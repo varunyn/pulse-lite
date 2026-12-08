@@ -235,23 +235,43 @@ class TestGateCandidateFiltering(PulseLiteTestCase):
         self.assertIn("22", json.dumps(trips[0]))
 
     def test_cooldown_excludes_recently_nudged_theme(self):
-        self.insert_item(topic="hawaii food", status="delivered",
+        self.insert_item(topic="hawaii trip", status="delivered",
                          last_nudged_at=NOW_DT.timestamp())
-        items = [make_item(31, "hawaii trip"), make_item(32, "home studio")]
+        items = [make_item(31, "hawaii trip planning"), make_item(32, "home studio")]
         _, fake = self.gate(items)
         ctx = fake.candidates()
         topics = [c.get("topic") for c in ctx["candidates"]]
-        self.assertNotIn("hawaii trip", topics)  # word-overlap with "hawaii food"
+        # High overlap with the nudged topic ("hawaii trip") still cools down.
+        self.assertNotIn("hawaii trip planning", topics)
         self.assertIn("home studio", topics)
-        self.assertIn("hawaii food", ctx["recently_nudged_topics"])
+        self.assertIn("hawaii trip", ctx["recently_nudged_topics"])
+
+    def test_single_word_overlap_does_not_cool_down_distinct_subtopic(self):
+        for nudged in ("hawaii trip", "immich client", "baby website"):
+            self.insert_item(topic=nudged, status="delivered",
+                             last_nudged_at=NOW_DT.timestamp())
+        items = [
+            make_item(71, "hawaii weather"),
+            make_item(72, "hawaii food"),
+            make_item(73, "rustich client"),
+            make_item(74, "baby svg"),
+            make_item(75, "hawaii trip"),  # same topic: still cooled down
+        ]
+        _, fake = self.gate(items)
+        topics = [c.get("topic") for c in fake.candidates()["candidates"]]
+        self.assertIn("hawaii weather", topics)
+        self.assertIn("hawaii food", topics)
+        self.assertIn("rustich client", topics)
+        self.assertIn("baby svg", topics)
+        self.assertNotIn("hawaii trip", topics)
 
     def test_due_today_overrides_cooldown(self):
-        self.insert_item(topic="hawaii food", status="delivered",
+        self.insert_item(topic="hawaii trip", status="delivered",
                          last_nudged_at=NOW_DT.timestamp())
-        items = [make_item(41, "hawaii trip", due=DAY)]
+        items = [make_item(41, "hawaii trip planning", due=DAY)]
         result, fake = self.gate(items)
         topics = [c.get("topic") for c in fake.candidates()["candidates"]]
-        self.assertIn("hawaii trip", topics)
+        self.assertIn("hawaii trip planning", topics)
         self.assertEqual(result["status"], "ok")
 
     def test_cooldown_expires_after_window(self):
@@ -263,11 +283,42 @@ class TestGateCandidateFiltering(PulseLiteTestCase):
         self.assertIn("hawaii trip", topics)
 
     def test_all_filtered_means_no_llm_call(self):
-        self.insert_item(topic="hawaii food", status="delivered",
+        self.insert_item(topic="hawaii trip", status="delivered",
                          last_nudged_at=NOW_DT.timestamp())
         result, fake = self.gate([make_item(61, "hawaii trip")])
         self.assertEqual(result["status"], "empty")
         self.assertEqual(fake.calls, [])
+
+
+class TestDistinctItemPool(PulseLiteTestCase):
+    def test_duplicates_do_not_starve_older_distinct_topic(self):
+        oahu_id = self.insert_item(topic="oahu food")
+        hawaii_ids = [self.insert_item(topic="hawaii trip") for _ in range(9)]
+        # The old pre-dedup slice held only duplicates of the newest topic.
+        self.assertEqual({i["topic"] for i in scanner.recent_items(limit=8)},
+                         {"hawaii trip"})
+
+        distinct = scanner.recent_distinct_items(limit=8)
+        self.assertEqual([i["topic"] for i in distinct],
+                         ["hawaii trip", "oahu food"])
+        # Newest duplicate per topic is the representative kept.
+        self.assertEqual(distinct[0]["id"], hawaii_ids[-1])
+        self.assertEqual(distinct[1]["id"], oahu_id)
+
+    def test_distinct_topic_reaches_gate_candidates(self):
+        oahu_id = self.insert_item(topic="oahu food")
+        for _ in range(9):
+            self.insert_item(topic="hawaii trip")
+        fake = FakeAux({
+            "send": True, "score": 8, "chosen_index": 1,
+            "reason": "ok", "message": "How did the Oahu food planning go?",
+        })
+        fake.install()
+        digest = scanner.build_digest(limit=8, serendipity_enabled=False)
+        topics = [c.get("topic") for c in fake.candidates()["candidates"]]
+        self.assertEqual(topics, ["hawaii trip", "oahu food"])
+        self.assertEqual(digest["status"], "ok")
+        self.assertEqual(digest["item_ids"], [oahu_id])
 
 
 class TestJevGate(unittest.TestCase):

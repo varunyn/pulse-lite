@@ -359,6 +359,28 @@ def _topic_words(topic: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9]+", str(topic or "").lower()) if len(w) > 3}
 
 
+def _topic_tokens(topic: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", str(topic or "").lower()))
+
+
+def _topic_cooldown_match(topic_key: str, nudged_topic: str) -> bool:
+    """True only when two topics are the same / genuinely equivalent topic.
+
+    A single shared word is not enough: "hawaii trip" must not cool down
+    "hawaii weather", nor "immich client" block "rustich client". Topics
+    match on identical token sets (any word order) or a Jaccard overlap of
+    at least 0.5 (e.g. "hawaii trip" vs "hawaii trip planning").
+    """
+    candidate = _topic_tokens(topic_key)
+    nudged = _topic_tokens(nudged_topic)
+    if not candidate or not nudged:
+        return False
+    if candidate == nudged:
+        return True
+    overlap = candidate & nudged
+    return len(overlap) / len(candidate | nudged) >= 0.5
+
+
 def _recently_nudged_topics(conn: sqlite3.Connection, now: float) -> List[str]:
     """Topics (lowercased) with any item nudged inside the topic-cooldown window."""
     ensure_tables(conn)
@@ -559,9 +581,6 @@ def choose_and_compose(
     seen = _seen_keys(conn, now)
 
     nudged_topics = _recently_nudged_topics(conn, now)
-    nudged_words: set[str] = set()
-    for t in nudged_topics:
-        nudged_words |= _topic_words(t)
     today_str = now_dt.strftime("%Y-%m-%d") if hasattr(now_dt, "strftime") else str(now_dt)[:10]
 
     candidates: List[Dict[str, Any]] = []
@@ -576,11 +595,15 @@ def choose_and_compose(
             if topic_key in seen_topics:
                 continue
             seen_topics.add(topic_key)
-        # Topic cooldown: don't re-nudge a theme that was already sent recently
-        # (word overlap catches near-duplicates like "hawaii trip" vs
-        # "hawaii planning"). A genuinely due-today/overdue item still passes.
+        # Topic cooldown: don't re-nudge a theme that was already sent recently.
+        # Only the same / genuinely equivalent topic cools down (see
+        # _topic_cooldown_match) -- a single shared domain word must not block
+        # distinct subtopics like "hawaii trip" vs "hawaii food". A genuinely
+        # due-today/overdue item still passes.
         due = str(item.get("due") or "")[:10]
-        if nudged_words and _topic_words(topic_key) & nudged_words:
+        if topic_key and nudged_topics and any(
+            _topic_cooldown_match(topic_key, nudged) for nudged in nudged_topics
+        ):
             if not (due and due <= today_str):
                 continue
         candidates.append({

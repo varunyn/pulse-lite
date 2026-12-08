@@ -553,7 +553,10 @@ def build_digest(
     vault_include_paths: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Compose an organic nudge via the decision gate (or plain fallback if organic=False)."""
-    items = recent_items(limit=max(limit, 8))
+    # Deduplicate by topic before applying the limit: slicing the newest
+    # `limit` rows first lets duplicate items on one topic starve older
+    # distinct topics out of the candidate pool.
+    items = recent_distinct_items(limit=max(limit, 8))
     if organic:
         from . import serendipity
         try:
@@ -619,6 +622,51 @@ def recent_items(limit: int = 20, status: str = "open") -> List[Dict[str, Any]]:
                 "SELECT id, kind, topic, text, evidence, due, explicit, session_id,"
                 " created_at, status, snooze_until"
                 f" FROM items{where} ORDER BY id DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        return []
+    return [
+        {"id": r[0], "kind": r[1], "topic": r[2], "text": r[3], "evidence": r[4],
+         "due": r[5], "explicit": bool(r[6]), "session_id": r[7],
+         "created_at": r[8], "status": r[9], "snooze_until": r[10]}
+        for r in rows
+    ]
+
+
+def recent_distinct_items(limit: int = 8, status: str = "open") -> List[Dict[str, Any]]:
+    """Newest item per topic, newest-first, capped at `limit` distinct topics.
+
+    Deduplication happens in SQL before the LIMIT, so many duplicate items
+    on one topic cannot push older distinct topics out of the result.
+    Items with an empty topic are never deduplicated against each other
+    (mirroring the gate's candidate builder)."""
+    if limit <= 0:
+        return []
+    where = ""
+    params: Any = ()
+    if status != "all":
+        if status not in ("open", "delivered", "done", "cancelled"):
+            status = "open"
+        where, params = (" WHERE status=?", (status,))
+    # ROW_NUMBER partition key: lowercased topic, or a per-item key for
+    # empty-topic rows so each of those rows forms its own partition.
+    partition = (
+        "CASE WHEN lower(trim(topic)) = '' THEN '__item__:' || id"
+        " ELSE lower(trim(topic)) END"
+    )
+    try:
+        conn = connect()
+        try:
+            rows = conn.execute(
+                "SELECT id, kind, topic, text, evidence, due, explicit, session_id,"
+                " created_at, status, snooze_until FROM ("
+                " SELECT *, ROW_NUMBER() OVER ("
+                f" PARTITION BY {partition} ORDER BY id DESC) AS rn"
+                f" FROM items{where}"
+                ") WHERE rn = 1 ORDER BY id DESC LIMIT ?",
                 (*params, limit),
             ).fetchall()
         finally:
