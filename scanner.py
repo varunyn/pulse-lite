@@ -35,6 +35,9 @@ INJECTION_PERMISSION_DETAIL = (
     "Gateway injection permission denied. Enable "
     "plugins.entries.pulse-lite.allow_gateway_injection for this profile."
 )
+# Legacy framing prefix, kept only so transcripts injected before plain-text
+# injection (v0.3.3) are still recognised and excluded by the scanner. New
+# injections are plain text; see record_injected().
 _GATEWAY_NUDGE_PREFIX = (
     "[System proactive nudge from pulse-lite — deliver or adapt this brief "
     "reminder for the user in your own voice. It is addressed to the user, not to you.]\n\n"
@@ -129,6 +132,10 @@ def connect() -> sqlite3.Connection:
     conn.execute(
         "CREATE TABLE IF NOT EXISTS home("
         " session_key TEXT PRIMARY KEY, set_at REAL NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS injected_nudges("
+        " text TEXT PRIMARY KEY, injected_at REAL NOT NULL)"
     )
     _ensure_nudges_table(conn)
     _ensure_jitter_table(conn)
@@ -250,18 +257,60 @@ def _transcript(messages: List[Dict[str, str]], limit: int) -> str:
 
 
 def format_gateway_nudge(text: str) -> str:
-    """Frame the injected reminder and identify it to the scanner as synthetic input."""
-    return f"{_GATEWAY_NUDGE_PREFIX}{text}"
+    """Return the reminder exactly as it should appear in the home chat.
+
+    Plain text only: the chat UI shows injected user-role content verbatim, so
+    any framing line would be visible to the user. Synthetic turns are instead
+    recorded via record_injected() and excluded from later scans by exact text.
+    """
+    return text
 
 
-def _exclude_gateway_nudges(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def record_injected(text: str) -> None:
+    """Remember an injected nudge text so scan_session can exclude that turn."""
+    if not text:
+        return
+    try:
+        conn = connect()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO injected_nudges(text, injected_at) VALUES(?, ?)",
+                (text, time.time()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - exclusion is best-effort, never block delivery
+        logger.exception("pulse-lite: record_injected failed")
+
+
+def _injected_texts() -> set[str]:
+    try:
+        conn = connect()
+        try:
+            rows = conn.execute("SELECT text FROM injected_nudges").fetchall()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        return set()
+    return {str(r[0]) for r in rows}
+
+
+def _exclude_gateway_nudges(
+    messages: List[Dict[str, Any]],
+    injected_texts: Optional[set[str]] = None,
+) -> List[Dict[str, Any]]:
     """Drop the nudge and assistant output until the next genuine user message."""
+    if injected_texts is None:
+        injected_texts = _injected_texts()
     kept: List[Dict[str, Any]] = []
     in_synthetic_turn = False
     for message in messages:
         role = message.get("role")
         content = str(message.get("content") or "")
-        if role == "user" and content.startswith(_GATEWAY_NUDGE_PREFIX):
+        if role == "user" and (
+            content.startswith(_GATEWAY_NUDGE_PREFIX) or content.strip() in injected_texts
+        ):
             in_synthetic_turn = True
             continue
         if role == "user":
@@ -1108,6 +1157,7 @@ def tick(
             "digest": digest["text"], "item_ids": digest.get("item_ids") or [],
             "score": digest.get("score"), "scanned": scanned, **permission_diagnostic,
         }
+    record_injected(digest["text"])
     try:
         conn = connect()
         try:

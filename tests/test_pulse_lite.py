@@ -1252,8 +1252,7 @@ class TestIssue1Fixes(PulseLiteTestCase):
         self.assertEqual(len(captured), 1)
         payload, sent_key = captured[0]
         self.assertEqual(sent_key, key)
-        self.assertIn("addressed to the user, not to you", payload)
-        self.assertIn("Hey, you mentioned renewing your passport today.", payload)
+        self.assertEqual(payload, "Hey, you mentioned renewing your passport today.")
 
     def test_scan_excludes_synthetic_nudge_exchange_but_keeps_real_short_chat(self):
         messages = [
@@ -1263,6 +1262,7 @@ class TestIssue1Fixes(PulseLiteTestCase):
             {"role": "user", "content": "Actually, I renewed it this morning."},
             {"role": "assistant", "content": "Great, that's done."},
         ]
+        scanner.record_injected("Check your passport")
         scanner.export_messages = lambda _sid: (messages, True)
         captured = []
         aux = types.ModuleType("agent.auxiliary_client")
@@ -1278,6 +1278,15 @@ class TestIssue1Fixes(PulseLiteTestCase):
         self.assertNotIn("Check your passport", captured[0])
         self.assertNotIn("You may want to check", captured[0])
         self.assertNotIn("phrase this naturally", captured[0])
+
+    def test_legacy_prefixed_nudge_still_excluded(self):
+        messages = [
+            {"role": "user", "content": scanner._GATEWAY_NUDGE_PREFIX + "Old check-in"},
+            {"role": "assistant", "content": "Old reply."},
+            {"role": "user", "content": "Real message."},
+        ]
+        kept = scanner._exclude_gateway_nudges(messages, injected_texts=set())
+        self.assertEqual([m["content"] for m in kept], ["Real message."])
 
 
 if __name__ == "__main__":

@@ -229,6 +229,7 @@ def _make_injector():
         deadline = time.monotonic() + ROUTE_VERIFY_SECONDS
         while True:
             if _transcript_contains(key, text[:80]):
+                scanner.record_injected(text)
                 return scanner.InjectionOutcome.DELIVERED
             if time.monotonic() >= deadline:
                 logger.warning(

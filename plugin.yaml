@@ -1,5 +1,5 @@
 name: pulse-lite
-version: 0.1.0
+version: 0.3.3
 description: "Pulse-lite: organic serendipity & follow-up engine. Mines ended sessions, Mnemosyne memories, and Obsidian vault signals; uses a cheap decision gate to send at most five natural, non-cron nudges per day (never 22:00-07:00), with a per-topic cooldown so the same theme is not repeated."
 author: daily
 license: MIT
