@@ -115,15 +115,15 @@ class PulseLiteTestCase(unittest.TestCase):
             os.environ["HERMES_HOME"] = self._prev_home
 
     def insert_item(self, *, topic, status="open", last_nudged_at=None, kind="commitment",
-                    due=None, created_at=None):
+                    due=None, created_at=None, snooze_until=0):
         conn = scanner.connect()
         try:
             cur = conn.execute(
                 "INSERT INTO items(kind, topic, text, evidence, due, explicit,"
-                " session_id, created_at, status, last_nudged_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                " session_id, created_at, status, last_nudged_at, snooze_until)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (kind, topic, "text", "evidence", due, 1, "s1",
-                 created_at or scanner.time.time(), status, last_nudged_at),
+                 created_at or scanner.time.time(), status, last_nudged_at, snooze_until),
             )
             conn.commit()
             return cur.lastrowid
@@ -236,7 +236,7 @@ class TestGateCandidateFiltering(PulseLiteTestCase):
 
     def test_cooldown_excludes_recently_nudged_theme(self):
         self.insert_item(topic="hawaii trip", status="delivered",
-                         last_nudged_at=NOW_DT.timestamp())
+                         last_nudged_at=scanner.time.time())
         items = [make_item(31, "hawaii trip planning"), make_item(32, "home studio")]
         _, fake = self.gate(items)
         ctx = fake.candidates()
@@ -249,7 +249,7 @@ class TestGateCandidateFiltering(PulseLiteTestCase):
     def test_single_word_overlap_does_not_cool_down_distinct_subtopic(self):
         for nudged in ("hawaii trip", "immich client", "baby website"):
             self.insert_item(topic=nudged, status="delivered",
-                             last_nudged_at=NOW_DT.timestamp())
+                             last_nudged_at=scanner.time.time())
         items = [
             make_item(71, "hawaii weather"),
             make_item(72, "hawaii food"),
@@ -265,9 +265,28 @@ class TestGateCandidateFiltering(PulseLiteTestCase):
         self.assertIn("baby svg", topics)
         self.assertNotIn("hawaii trip", topics)
 
+    def test_one_word_topic_does_not_cool_down_longer_subtopic(self):
+        self.insert_item(topic="hawaii", status="delivered",
+                         last_nudged_at=scanner.time.time())
+        items = [make_item(81, "hawaii trip"), make_item(82, "hawaii")]
+        _, fake = self.gate(items)
+        topics = [c.get("topic") for c in fake.candidates()["candidates"]]
+        # One shared token must not block, but the identical topic still does.
+        self.assertIn("hawaii trip", topics)
+        self.assertNotIn("hawaii", topics)
+
+    def test_non_ascii_topics_cool_down_only_on_matching_tokens(self):
+        self.insert_item(topic="東京 hotel", status="delivered",
+                         last_nudged_at=scanner.time.time())
+        items = [make_item(91, "東京 hotel"), make_item(92, "京都 hotel")]
+        _, fake = self.gate(items)
+        topics = [c.get("topic") for c in fake.candidates()["candidates"]]
+        self.assertNotIn("東京 hotel", topics)  # exact non-ASCII topic cools down
+        self.assertIn("京都 hotel", topics)  # sharing only "hotel" does not
+
     def test_due_today_overrides_cooldown(self):
         self.insert_item(topic="hawaii trip", status="delivered",
-                         last_nudged_at=NOW_DT.timestamp())
+                         last_nudged_at=scanner.time.time())
         items = [make_item(41, "hawaii trip planning", due=DAY)]
         result, fake = self.gate(items)
         topics = [c.get("topic") for c in fake.candidates()["candidates"]]
@@ -275,8 +294,10 @@ class TestGateCandidateFiltering(PulseLiteTestCase):
         self.assertEqual(result["status"], "ok")
 
     def test_cooldown_expires_after_window(self):
-        self.insert_item(topic="hawaii food", status="delivered",
-                         last_nudged_at=NOW_DT.timestamp() - 8 * 86400)
+        # Same topic as the candidate: it is the window, not the
+        # single-word non-match, that lets this back through.
+        self.insert_item(topic="hawaii trip", status="delivered",
+                         last_nudged_at=scanner.time.time() - 8 * 86400)
         items = [make_item(51, "hawaii trip")]
         _, fake = self.gate(items)
         topics = [c.get("topic") for c in fake.candidates()["candidates"]]
@@ -284,7 +305,7 @@ class TestGateCandidateFiltering(PulseLiteTestCase):
 
     def test_all_filtered_means_no_llm_call(self):
         self.insert_item(topic="hawaii trip", status="delivered",
-                         last_nudged_at=NOW_DT.timestamp())
+                         last_nudged_at=scanner.time.time())
         result, fake = self.gate([make_item(61, "hawaii trip")])
         self.assertEqual(result["status"], "empty")
         self.assertEqual(fake.calls, [])
@@ -319,6 +340,29 @@ class TestDistinctItemPool(PulseLiteTestCase):
         self.assertEqual(topics, ["hawaii trip", "oahu food"])
         self.assertEqual(digest["status"], "ok")
         self.assertEqual(digest["item_ids"], [oahu_id])
+
+    def test_snoozed_newest_does_not_hide_older_eligible_same_topic(self):
+        due_id = self.insert_item(topic="road trip", due=DAY)
+        self.insert_item(topic="road trip",
+                         snooze_until=scanner.time.time() + 86400)
+        distinct = scanner.recent_distinct_items(limit=8)
+        # Snoozing is per-item: the older unsnoozed (due-today) row is the
+        # topic representative, not the newer snoozed one the gate would drop.
+        self.assertEqual([i["id"] for i in distinct], [due_id])
+
+    def test_tab_padded_duplicate_topics_collapse_like_the_gate(self):
+        oahu_id = self.insert_item(topic="oahu food")
+        for _ in range(9):
+            self.insert_item(topic="\thawaii trip\t")
+        distinct = scanner.recent_distinct_items(limit=8)
+        self.assertEqual([i["id"] for i in distinct[1:]], [oahu_id])
+        self.assertEqual(len(distinct), 2)
+
+    def test_empty_topic_never_collides_with_literal_topic(self):
+        empty_id = self.insert_item(topic="")
+        literal_id = self.insert_item(topic=f"__item__:{empty_id}")
+        distinct = scanner.recent_distinct_items(limit=8)
+        self.assertEqual([i["id"] for i in distinct], [literal_id, empty_id])
 
 
 class TestJevGate(unittest.TestCase):

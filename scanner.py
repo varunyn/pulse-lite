@@ -637,12 +637,15 @@ def recent_items(limit: int = 20, status: str = "open") -> List[Dict[str, Any]]:
 
 
 def recent_distinct_items(limit: int = 8, status: str = "open") -> List[Dict[str, Any]]:
-    """Newest item per topic, newest-first, capped at `limit` distinct topics.
+    """One representative item per topic, newest-first, capped at `limit` topics.
 
     Deduplication happens in SQL before the LIMIT, so many duplicate items
-    on one topic cannot push older distinct topics out of the result.
-    Items with an empty topic are never deduplicated against each other
-    (mirroring the gate's candidate builder)."""
+    on one topic cannot push older distinct topics out of the result. The
+    representative is the newest *eligible* item: a snoozed item never hides
+    an older unsnoozed item on the same topic (snoozing is per-item, and the
+    gate simply drops snoozed candidates). Items with an empty topic are
+    never deduplicated against each other (mirroring the gate's candidate
+    builder). Requires SQLite >= 3.25 for ROW_NUMBER()."""
     if limit <= 0:
         return []
     where = ""
@@ -651,11 +654,17 @@ def recent_distinct_items(limit: int = 8, status: str = "open") -> List[Dict[str
         if status not in ("open", "delivered", "done", "cancelled"):
             status = "open"
         where, params = (" WHERE status=?", (status,))
-    # ROW_NUMBER partition key: lowercased topic, or a per-item key for
-    # empty-topic rows so each of those rows forms its own partition.
+    # Match the gate's topic identity (strip + lower): SQLite trim() only
+    # removes spaces by default, so name the whitespace characters Python's
+    # strip() also removes at the ends.
+    norm = ("lower(trim(topic, ' ' || char(9) || char(10) || char(11)"
+            " || char(12) || char(13)))")
+    # Partition by (is-empty, per-row id | normalised topic): the flag keeps
+    # a literal topic string from ever colliding with an empty-topic row's
+    # per-item key.
     partition = (
-        "CASE WHEN lower(trim(topic)) = '' THEN '__item__:' || id"
-        " ELSE lower(trim(topic)) END"
+        f"CASE WHEN {norm} = '' THEN 1 ELSE 0 END,"
+        f" CASE WHEN {norm} = '' THEN id ELSE {norm} END"
     )
     try:
         conn = connect()
@@ -664,10 +673,12 @@ def recent_distinct_items(limit: int = 8, status: str = "open") -> List[Dict[str
                 "SELECT id, kind, topic, text, evidence, due, explicit, session_id,"
                 " created_at, status, snooze_until FROM ("
                 " SELECT *, ROW_NUMBER() OVER ("
-                f" PARTITION BY {partition} ORDER BY id DESC) AS rn"
+                f" PARTITION BY {partition}"
+                " ORDER BY CASE WHEN snooze_until > ? THEN 1 ELSE 0 END, id DESC)"
+                " AS rn"
                 f" FROM items{where}"
                 ") WHERE rn = 1 ORDER BY id DESC LIMIT ?",
-                (*params, limit),
+                (time.time(), *params, limit),
             ).fetchall()
         finally:
             conn.close()

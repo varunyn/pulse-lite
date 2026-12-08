@@ -360,16 +360,20 @@ def _topic_words(topic: str) -> set[str]:
 
 
 def _topic_tokens(topic: str) -> set[str]:
-    return set(re.findall(r"[a-z0-9]+", str(topic or "").lower()))
+    # Unicode-aware tokens (minus underscore): non-ASCII topics tokenize the
+    # same way ASCII ones do instead of collapsing to an empty/shared set.
+    return set(re.findall(r"[^\W_]+", str(topic or "").lower(), flags=re.UNICODE))
 
 
 def _topic_cooldown_match(topic_key: str, nudged_topic: str) -> bool:
     """True only when two topics are the same / genuinely equivalent topic.
 
     A single shared word is not enough: "hawaii trip" must not cool down
-    "hawaii weather", nor "immich client" block "rustich client". Topics
-    match on identical token sets (any word order) or a Jaccard overlap of
-    at least 0.5 (e.g. "hawaii trip" vs "hawaii trip planning").
+    "hawaii weather", nor "immich client" block "rustich client", nor a
+    one-word "hawaii" cool down "hawaii trip". Topics match on identical
+    token sets (any word order), or on at least two shared tokens with a
+    Jaccard overlap of at least 0.5 (e.g. "hawaii trip" vs
+    "hawaii trip planning").
     """
     candidate = _topic_tokens(topic_key)
     nudged = _topic_tokens(nudged_topic)
@@ -378,7 +382,7 @@ def _topic_cooldown_match(topic_key: str, nudged_topic: str) -> bool:
     if candidate == nudged:
         return True
     overlap = candidate & nudged
-    return len(overlap) / len(candidate | nudged) >= 0.5
+    return len(overlap) >= 2 and len(overlap) / len(candidate | nudged) >= 0.5
 
 
 def _recently_nudged_topics(conn: sqlite3.Connection, now: float) -> List[str]:
