@@ -299,13 +299,34 @@ class TestGateCandidateFiltering(PulseLiteTestCase):
         self.insert_item(topic=fire, status="delivered",
                          last_nudged_at=scanner.time.time())
         items = [make_item(95, "C++"), make_item(96, "C#"),
-                 make_item(97, fire), make_item(98, drop)]
+                 make_item(97, fire), make_item(98, drop),
+                 make_item(99, "C")]
         _, fake = self.gate(items)
         topics = [c.get("topic") for c in fake.candidates()["candidates"]]
         self.assertNotIn("C++", topics)  # exact match cools down
         self.assertIn("C#", topics)  # '+' vs '#': different topics, not {"c"}
+        self.assertIn("C", topics)  # the bare letter is yet another topic
         self.assertNotIn(fire, topics)  # identical emoji-only topic cools down
         self.assertIn(drop, topics)
+
+    def test_shared_or_attached_emoji_does_not_change_the_topic(self):
+        fire = "\U0001F525"
+        plane = "\u2708\ufe0f"  # ✈️ (symbol + variation selector)
+        self.insert_item(topic=f"hawaii trip {fire}", status="delivered",
+                         last_nudged_at=scanner.time.time())
+        self.insert_item(topic=f"hawaii tour{plane}", status="delivered",
+                         last_nudged_at=scanner.time.time())
+        items = [make_item(101, f"hawaii weather {fire}"),
+                 make_item(102, "hawaii tour"),
+                 make_item(103, f"hawaii trip {fire}")]
+        _, fake = self.gate(items)
+        topics = [c.get("topic") for c in fake.candidates()["candidates"]]
+        # A shared decorative emoji is not a second shared word.
+        self.assertIn(f"hawaii weather {fire}", topics)
+        # An emoji attached to a word does not fuse into/break the token:
+        # same words as the nudged topic, so it still cools down.
+        self.assertNotIn("hawaii tour", topics)
+        self.assertNotIn(f"hawaii trip {fire}", topics)  # exact match
 
     def test_due_today_overrides_cooldown(self):
         self.insert_item(topic="hawaii trip", status="delivered",

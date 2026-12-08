@@ -361,18 +361,21 @@ def _topic_words(topic: str) -> set[str]:
 
 
 def _topic_tokens(topic: str) -> set[str]:
-    # Unicode-aware tokens: runs of letter/mark/number/symbol characters.
-    # Category "M" (combining marks) stays attached to its base character,
-    # so e.g. Devanagari vowel signs remain part of the token instead of
-    # being dropped ('कुल' vs 'काल') the way a plain \w+ scan drops them.
-    # Category "S" (symbols) keeps distinguishing punctuation-like symbols
-    # attached to a word ('C++' tokenizes as {"c++"}, not {"c"}) and makes
-    # symbol/emoji-only topics tokenize at all; punctuation (category "P")
-    # still separates, so "home-studio" and "trip!" behave as before.
+    # Word tokens: runs of letter/mark/number characters. Category "M"
+    # (combining marks) stays attached to its base character, so e.g.
+    # Devanagari vowel signs remain part of the token instead of being
+    # dropped ('कुल' vs 'काल') the way a plain \w+ scan drops them.
+    # Symbols/emoji are not word characters here: a decorative or shared
+    # emoji must neither count toward overlap ("hawaii weather 🔥" is not
+    # the "hawaii trip 🔥" topic) nor fuse with a word ("trip✈️" still
+    # contains the token "trip"). Variation selectors are dropped for the
+    # same reason. Symbols that *name* a topic are handled separately by
+    # _topic_name_symbols().
+    text = str(topic or "").lower().replace("\ufe0e", "").replace("\ufe0f", "")
     tokens: set[str] = set()
     current: List[str] = []
-    for char in str(topic or "").lower():
-        if unicodedata.category(char)[0] in "LMNS":
+    for char in text:
+        if unicodedata.category(char)[0] in "LMN":
             current.append(char)
         elif current:
             tokens.add("".join(current))
@@ -380,6 +383,26 @@ def _topic_tokens(topic: str) -> set[str]:
     if current:
         tokens.add("".join(current))
     return tokens
+
+
+def _topic_name_symbols(topic: str) -> tuple:
+    """Symbols that distinguish otherwise identical word tokens.
+
+    Only symbols attached to a one-character word chunk count, because
+    there they are part of the name ('C++' vs 'C#' vs 'C'); symbols on
+    longer words or standing alone are decorative ('trip✈️', a trailing
+    '🔥') and do not change the topic. '+'/'#' count alongside Unicode
+    symbols even though '#' is punctuation category, not symbol."""
+    symbols: List[str] = []
+    for chunk in str(topic or "").lower().split():
+        word_chars = [c for c in chunk if unicodedata.category(c)[0] in "LMN"]
+        if len(word_chars) != 1:
+            continue
+        symbols.extend(
+            c for c in chunk
+            if unicodedata.category(c)[0] == "S" or c in "+#"
+        )
+    return tuple(symbols)
 
 
 def _topic_cooldown_match(topic_key: str, nudged_topic: str) -> bool:
@@ -403,7 +426,9 @@ def _topic_cooldown_match(topic_key: str, nudged_topic: str) -> bool:
     if not candidate or not nudged:
         return False
     if candidate == nudged:
-        return True
+        # Same words: still different topics if a name symbol differs
+        # ('C++' vs 'C#' vs 'C').
+        return _topic_name_symbols(topic_key) == _topic_name_symbols(nudged_topic)
     overlap = candidate & nudged
     return len(overlap) >= 2 and len(overlap) / len(candidate | nudged) >= 0.5
 
