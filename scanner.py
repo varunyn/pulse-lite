@@ -553,10 +553,12 @@ def build_digest(
     vault_include_paths: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Compose an organic nudge via the decision gate (or plain fallback if organic=False)."""
-    # Deduplicate by topic before applying the limit: slicing the newest
-    # `limit` rows first lets duplicate items on one topic starve older
-    # distinct topics out of the candidate pool.
-    items = recent_distinct_items(limit=max(limit, 8))
+    # Organic path: deduplicate by topic before applying the limit, so
+    # duplicate items on one topic cannot starve older distinct topics out
+    # of the gate's candidate pool. The plain fallback keeps its historical
+    # per-row listing.
+    items = (recent_distinct_items(limit=max(limit, 8)) if organic
+             else recent_items(limit=max(limit, 8)))
     if organic:
         from . import serendipity
         try:
@@ -607,7 +609,7 @@ def build_digest(
             "text": "\n".join(lines), "item_ids": [i["id"] for i in items[:limit]]}
 
 
-def recent_items(limit: int = 20, status: str = "open") -> List[Dict[str, Any]]:
+def recent_items(limit: int = 20, status: str = "open", offset: int = 0) -> List[Dict[str, Any]]:
     """Newest items; status one of open/delivered/done/cancelled/all (default open)."""
     where = ""
     params: Any = ()
@@ -621,8 +623,8 @@ def recent_items(limit: int = 20, status: str = "open") -> List[Dict[str, Any]]:
             rows = conn.execute(
                 "SELECT id, kind, topic, text, evidence, due, explicit, session_id,"
                 " created_at, status, snooze_until"
-                f" FROM items{where} ORDER BY id DESC LIMIT ?",
-                (*params, limit),
+                f" FROM items{where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                (*params, limit, max(0, offset)),
             ).fetchall()
         finally:
             conn.close()
@@ -637,59 +639,46 @@ def recent_items(limit: int = 20, status: str = "open") -> List[Dict[str, Any]]:
 
 
 def recent_distinct_items(limit: int = 8, status: str = "open") -> List[Dict[str, Any]]:
-    """One representative item per topic, newest-first, capped at `limit` topics.
+    """Newest unsnoozed item per topic, newest-first, capped at `limit` topics.
 
-    Deduplication happens in SQL before the LIMIT, so many duplicate items
-    on one topic cannot push older distinct topics out of the result. The
-    representative is the newest *eligible* item: a snoozed item never hides
-    an older unsnoozed item on the same topic (snoozing is per-item, and the
-    gate simply drops snoozed candidates). Items with an empty topic are
-    never deduplicated against each other (mirroring the gate's candidate
-    builder). Requires SQLite >= 3.25 for ROW_NUMBER()."""
+    This is the gate's candidate pool, so it mirrors the gate's own
+    eligibility and topic identity exactly, in Python: snoozed items are
+    skipped (the gate drops them before deduping, so a snoozed newest item
+    never hides an older eligible one on the same topic), and topics are
+    compared as strip().lower() -- the gate's topic_key. Doing the dedupe
+    in Python rather than SQL keeps one owner for topic identity: SQL
+    lower()/trim() only handle ASCII, so Unicode case folds or non-ASCII
+    whitespace (NBSP etc.) would otherwise split/copy topics differently
+    from the gate. Pages newest-first until `limit` distinct topics are
+    found, so duplicates cannot starve older distinct topics out of the
+    pool. Items whose topic is empty after stripping are never
+    deduplicated against each other (mirroring the gate)."""
     if limit <= 0:
         return []
-    where = ""
-    params: Any = ()
-    if status != "all":
-        if status not in ("open", "delivered", "done", "cancelled"):
-            status = "open"
-        where, params = (" WHERE status=?", (status,))
-    # Match the gate's topic identity (strip + lower): SQLite trim() only
-    # removes spaces by default, so name the whitespace characters Python's
-    # strip() also removes at the ends.
-    norm = ("lower(trim(topic, ' ' || char(9) || char(10) || char(11)"
-            " || char(12) || char(13)))")
-    # Partition by (is-empty, per-row id | normalised topic): the flag keeps
-    # a literal topic string from ever colliding with an empty-topic row's
-    # per-item key.
-    partition = (
-        f"CASE WHEN {norm} = '' THEN 1 ELSE 0 END,"
-        f" CASE WHEN {norm} = '' THEN id ELSE {norm} END"
-    )
-    try:
-        conn = connect()
-        try:
-            rows = conn.execute(
-                "SELECT id, kind, topic, text, evidence, due, explicit, session_id,"
-                " created_at, status, snooze_until FROM ("
-                " SELECT *, ROW_NUMBER() OVER ("
-                f" PARTITION BY {partition}"
-                " ORDER BY CASE WHEN snooze_until > ? THEN 1 ELSE 0 END, id DESC)"
-                " AS rn"
-                f" FROM items{where}"
-                ") WHERE rn = 1 ORDER BY id DESC LIMIT ?",
-                (time.time(), *params, limit),
-            ).fetchall()
-        finally:
-            conn.close()
-    except Exception:  # noqa: BLE001
-        return []
-    return [
-        {"id": r[0], "kind": r[1], "topic": r[2], "text": r[3], "evidence": r[4],
-         "due": r[5], "explicit": bool(r[6]), "session_id": r[7],
-         "created_at": r[8], "status": r[9], "snooze_until": r[10]}
-        for r in rows
-    ]
+    now = time.time()
+    result: List[Dict[str, Any]] = []
+    seen_topics: set[str] = set()
+    batch_size = 64
+    offset = 0
+    while len(result) < limit:
+        batch = recent_items(limit=batch_size, status=status, offset=offset)
+        if not batch:
+            break
+        for item in batch:
+            if float(item.get("snooze_until") or 0) > now:
+                continue
+            topic_key = str(item.get("topic") or "").strip().lower()
+            if topic_key:
+                if topic_key in seen_topics:
+                    continue
+                seen_topics.add(topic_key)
+            result.append(item)
+            if len(result) >= limit:
+                break
+        if len(batch) < batch_size:
+            break
+        offset += len(batch)
+    return result
 
 
 def mark_delivered(item_ids: List[int]) -> None:

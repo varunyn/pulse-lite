@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import types
+import unicodedata
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TypedDict
@@ -360,9 +361,21 @@ def _topic_words(topic: str) -> set[str]:
 
 
 def _topic_tokens(topic: str) -> set[str]:
-    # Unicode-aware tokens (minus underscore): non-ASCII topics tokenize the
-    # same way ASCII ones do instead of collapsing to an empty/shared set.
-    return set(re.findall(r"[^\W_]+", str(topic or "").lower(), flags=re.UNICODE))
+    # Unicode-aware tokens: runs of letter/mark/number characters. Category
+    # "M" (combining marks) stays attached to its base character, so e.g.
+    # Devanagari vowel signs remain part of the token instead of being
+    # dropped ('कुल' vs 'काल') the way a plain \w+ scan drops them.
+    tokens: set[str] = set()
+    current: List[str] = []
+    for char in str(topic or "").lower():
+        if unicodedata.category(char)[0] in "LMN":
+            current.append(char)
+        elif current:
+            tokens.add("".join(current))
+            current = []
+    if current:
+        tokens.add("".join(current))
+    return tokens
 
 
 def _topic_cooldown_match(topic_key: str, nudged_topic: str) -> bool:

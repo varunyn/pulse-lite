@@ -278,11 +278,18 @@ class TestGateCandidateFiltering(PulseLiteTestCase):
     def test_non_ascii_topics_cool_down_only_on_matching_tokens(self):
         self.insert_item(topic="東京 hotel", status="delivered",
                          last_nudged_at=scanner.time.time())
-        items = [make_item(91, "東京 hotel"), make_item(92, "京都 hotel")]
+        self.insert_item(topic="कुल", status="delivered",
+                         last_nudged_at=scanner.time.time())
+        items = [make_item(91, "東京 hotel"), make_item(92, "京都 hotel"),
+                 make_item(93, "कुल"), make_item(94, "काल")]
         _, fake = self.gate(items)
         topics = [c.get("topic") for c in fake.candidates()["candidates"]]
         self.assertNotIn("東京 hotel", topics)  # exact non-ASCII topic cools down
         self.assertIn("京都 hotel", topics)  # sharing only "hotel" does not
+        self.assertNotIn("कुल", topics)  # exact match cools down
+        # काल differs only by a combining vowel sign; that mark is part of
+        # the token, so this is a different topic, not a cool-down match.
+        self.assertIn("काल", topics)
 
     def test_due_today_overrides_cooldown(self):
         self.insert_item(topic="hawaii trip", status="delivered",
@@ -345,18 +352,34 @@ class TestDistinctItemPool(PulseLiteTestCase):
         due_id = self.insert_item(topic="road trip", due=DAY)
         self.insert_item(topic="road trip",
                          snooze_until=scanner.time.time() + 86400)
+        # A topic whose only items are snoozed is not a gate candidate either.
+        self.insert_item(topic="snoozed only",
+                         snooze_until=scanner.time.time() + 86400)
         distinct = scanner.recent_distinct_items(limit=8)
-        # Snoozing is per-item: the older unsnoozed (due-today) row is the
-        # topic representative, not the newer snoozed one the gate would drop.
+        # Snoozing is per-item and the gate drops snoozed rows before
+        # deduping: the older unsnoozed (due-today) row represents the topic.
         self.assertEqual([i["id"] for i in distinct], [due_id])
 
-    def test_tab_padded_duplicate_topics_collapse_like_the_gate(self):
+    def test_mixed_padding_and_case_variants_collapse_like_the_gate(self):
         oahu_id = self.insert_item(topic="oahu food")
-        for _ in range(9):
-            self.insert_item(topic="\thawaii trip\t")
+        # Variants that are one topic to Python's strip().lower() but were
+        # several to SQL lower(trim(...)): tabs, NBSP, ASCII spaces, case.
+        variants = ("hawaii trip", "\thawaii trip", " hawaii trip\t",
+                    "HAWAII TRIP", "\xa0hawaii trip\xa0", "Hawaii Trip")
+        for index in range(9):
+            self.insert_item(topic=variants[index % len(variants)])
         distinct = scanner.recent_distinct_items(limit=8)
         self.assertEqual([i["id"] for i in distinct[1:]], [oahu_id])
         self.assertEqual(len(distinct), 2)
+
+    def test_plain_digest_keeps_individual_rows(self):
+        ids = [self.insert_item(topic="road trip") for _ in range(2)]
+        snoozed_id = self.insert_item(
+            topic="road trip", snooze_until=scanner.time.time() + 86400)
+        digest = scanner.build_digest(limit=8, organic=False)
+        # The plain fallback lists rows as stored (including snoozed rows);
+        # topic dedupe is scoped to the organic candidate pool.
+        self.assertEqual(digest["item_ids"], [snoozed_id, *reversed(ids)])
 
     def test_empty_topic_never_collides_with_literal_topic(self):
         empty_id = self.insert_item(topic="")
