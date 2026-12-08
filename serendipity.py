@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import types
+import unicodedata
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TypedDict
@@ -359,6 +360,79 @@ def _topic_words(topic: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9]+", str(topic or "").lower()) if len(w) > 3}
 
 
+def _topic_tokens(topic: str) -> set[str]:
+    # Word tokens: runs of letter/mark/number characters. Category "M"
+    # (combining marks) stays attached to its base character, so e.g.
+    # Devanagari vowel signs remain part of the token instead of being
+    # dropped ('कुल' vs 'काल') the way a plain \w+ scan drops them.
+    # Symbols/emoji are not word characters here: a decorative or shared
+    # emoji must neither count toward overlap ("hawaii weather 🔥" is not
+    # the "hawaii trip 🔥" topic) nor fuse with a word ("trip✈️" still
+    # contains the token "trip"). Variation selectors are dropped for the
+    # same reason. Symbols that *name* a topic are handled separately by
+    # _topic_name_symbols().
+    text = str(topic or "").lower().replace("\ufe0e", "").replace("\ufe0f", "")
+    tokens: set[str] = set()
+    current: List[str] = []
+    for char in text:
+        if unicodedata.category(char)[0] in "LMN":
+            current.append(char)
+        elif current:
+            tokens.add("".join(current))
+            current = []
+    if current:
+        tokens.add("".join(current))
+    return tokens
+
+
+def _topic_name_symbols(topic: str) -> tuple:
+    """Symbols that distinguish otherwise identical word tokens.
+
+    Only symbols attached to a one-character word chunk count, because
+    there they are part of the name ('C++' vs 'C#' vs 'C'); symbols on
+    longer words or standing alone are decorative ('trip✈️', a trailing
+    '🔥') and do not change the topic. '+'/'#' count alongside Unicode
+    symbols even though '#' is punctuation category, not symbol."""
+    symbols: List[str] = []
+    for chunk in str(topic or "").lower().split():
+        word_chars = [c for c in chunk if unicodedata.category(c)[0] in "LMN"]
+        if len(word_chars) != 1:
+            continue
+        symbols.extend(
+            c for c in chunk
+            if unicodedata.category(c)[0] == "S" or c in "+#"
+        )
+    return tuple(symbols)
+
+
+def _topic_cooldown_match(topic_key: str, nudged_topic: str) -> bool:
+    """True only when two topics are the same / genuinely equivalent topic.
+
+    A single shared word is not enough: "hawaii trip" must not cool down
+    "hawaii weather", nor "immich client" block "rustich client", nor a
+    one-word "hawaii" cool down "hawaii trip". Topics match on identical
+    token sets (any word order), or on at least two shared tokens with a
+    Jaccard overlap of at least 0.5 (e.g. "hawaii trip" vs
+    "hawaii trip planning").
+    """
+    # Identical topics always match, even ones with no tokenizable
+    # characters (punctuation/symbol-only surfaces).
+    surface = " ".join(str(topic_key or "").lower().split())
+    nudged_surface = " ".join(str(nudged_topic or "").lower().split())
+    if surface and surface == nudged_surface:
+        return True
+    candidate = _topic_tokens(topic_key)
+    nudged = _topic_tokens(nudged_topic)
+    if not candidate or not nudged:
+        return False
+    if candidate == nudged:
+        # Same words: still different topics if a name symbol differs
+        # ('C++' vs 'C#' vs 'C').
+        return _topic_name_symbols(topic_key) == _topic_name_symbols(nudged_topic)
+    overlap = candidate & nudged
+    return len(overlap) >= 2 and len(overlap) / len(candidate | nudged) >= 0.5
+
+
 def _recently_nudged_topics(conn: sqlite3.Connection, now: float) -> List[str]:
     """Topics (lowercased) with any item nudged inside the topic-cooldown window."""
     ensure_tables(conn)
@@ -559,9 +633,6 @@ def choose_and_compose(
     seen = _seen_keys(conn, now)
 
     nudged_topics = _recently_nudged_topics(conn, now)
-    nudged_words: set[str] = set()
-    for t in nudged_topics:
-        nudged_words |= _topic_words(t)
     today_str = now_dt.strftime("%Y-%m-%d") if hasattr(now_dt, "strftime") else str(now_dt)[:10]
 
     candidates: List[Dict[str, Any]] = []
@@ -576,11 +647,15 @@ def choose_and_compose(
             if topic_key in seen_topics:
                 continue
             seen_topics.add(topic_key)
-        # Topic cooldown: don't re-nudge a theme that was already sent recently
-        # (word overlap catches near-duplicates like "hawaii trip" vs
-        # "hawaii planning"). A genuinely due-today/overdue item still passes.
+        # Topic cooldown: don't re-nudge a theme that was already sent recently.
+        # Only the same / genuinely equivalent topic cools down (see
+        # _topic_cooldown_match) -- a single shared domain word must not block
+        # distinct subtopics like "hawaii trip" vs "hawaii food". A genuinely
+        # due-today/overdue item still passes.
         due = str(item.get("due") or "")[:10]
-        if nudged_words and _topic_words(topic_key) & nudged_words:
+        if topic_key and nudged_topics and any(
+            _topic_cooldown_match(topic_key, nudged) for nudged in nudged_topics
+        ):
             if not (due and due <= today_str):
                 continue
         candidates.append({

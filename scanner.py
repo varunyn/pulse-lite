@@ -553,7 +553,12 @@ def build_digest(
     vault_include_paths: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Compose an organic nudge via the decision gate (or plain fallback if organic=False)."""
-    items = recent_items(limit=max(limit, 8))
+    # Organic path: deduplicate by topic before applying the limit, so
+    # duplicate items on one topic cannot starve older distinct topics out
+    # of the gate's candidate pool. The plain fallback keeps its historical
+    # per-row listing.
+    items = (recent_distinct_items(limit=max(limit, 8)) if organic
+             else recent_items(limit=max(limit, 8)))
     if organic:
         from . import serendipity
         try:
@@ -604,22 +609,32 @@ def build_digest(
             "text": "\n".join(lines), "item_ids": [i["id"] for i in items[:limit]]}
 
 
-def recent_items(limit: int = 20, status: str = "open") -> List[Dict[str, Any]]:
-    """Newest items; status one of open/delivered/done/cancelled/all (default open)."""
-    where = ""
-    params: Any = ()
+def recent_items(limit: int = 20, status: str = "open", offset: int = 0,
+                 before_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Newest items; status one of open/delivered/done/cancelled/all (default open).
+
+    `before_id` pages by keyset (id < before_id) instead of OFFSET, so rows
+    inserted/closed between page reads cannot shift the window."""
+    conditions: List[str] = []
+    param_list: List[Any] = []
     if status != "all":
         if status not in ("open", "delivered", "done", "cancelled"):
             status = "open"
-        where, params = (" WHERE status=?", (status,))
+        conditions.append("status=?")
+        param_list.append(status)
+    if before_id is not None:
+        conditions.append("id < ?")
+        param_list.append(before_id)
+    where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+    params: Any = tuple(param_list)
     try:
         conn = connect()
         try:
             rows = conn.execute(
                 "SELECT id, kind, topic, text, evidence, due, explicit, session_id,"
                 " created_at, status, snooze_until"
-                f" FROM items{where} ORDER BY id DESC LIMIT ?",
-                (*params, limit),
+                f" FROM items{where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                (*params, limit, max(0, offset)),
             ).fetchall()
         finally:
             conn.close()
@@ -631,6 +646,52 @@ def recent_items(limit: int = 20, status: str = "open") -> List[Dict[str, Any]]:
          "created_at": r[8], "status": r[9], "snooze_until": r[10]}
         for r in rows
     ]
+
+
+def recent_distinct_items(limit: int = 8, status: str = "open") -> List[Dict[str, Any]]:
+    """Newest unsnoozed item per topic, newest-first, capped at `limit` topics.
+
+    This is the gate's candidate pool, so it mirrors the gate's own
+    eligibility and topic identity exactly, in Python: snoozed items are
+    skipped (the gate drops them before deduping, so a snoozed newest item
+    never hides an older eligible one on the same topic), and topics are
+    compared as strip().lower() -- the gate's topic_key. Doing the dedupe
+    in Python rather than SQL keeps one owner for topic identity: SQL
+    lower()/trim() only handle ASCII, so Unicode case folds or non-ASCII
+    whitespace (NBSP etc.) would otherwise split/copy topics differently
+    from the gate. Pages newest-first until `limit` distinct topics are
+    found, so duplicates cannot starve older distinct topics out of the
+    pool. Paging is by keyset (id < last seen id), not OFFSET: rows
+    inserted or closed between page reads cannot shift the window, skip
+    an older distinct topic, or repeat a boundary row. Items whose topic
+    is empty after stripping are never deduplicated against each other
+    (mirroring the gate)."""
+    if limit <= 0:
+        return []
+    now = time.time()
+    result: List[Dict[str, Any]] = []
+    seen_topics: set[str] = set()
+    batch_size = 64
+    cursor: Optional[int] = None
+    while len(result) < limit:
+        batch = recent_items(limit=batch_size, status=status, before_id=cursor)
+        if not batch:
+            break
+        cursor = batch[-1]["id"]
+        for item in batch:
+            if float(item.get("snooze_until") or 0) > now:
+                continue
+            topic_key = str(item.get("topic") or "").strip().lower()
+            if topic_key:
+                if topic_key in seen_topics:
+                    continue
+                seen_topics.add(topic_key)
+            result.append(item)
+            if len(result) >= limit:
+                break
+        if len(batch) < batch_size:
+            break
+    return result
 
 
 def mark_delivered(item_ids: List[int]) -> None:

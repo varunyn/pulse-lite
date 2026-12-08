@@ -115,15 +115,15 @@ class PulseLiteTestCase(unittest.TestCase):
             os.environ["HERMES_HOME"] = self._prev_home
 
     def insert_item(self, *, topic, status="open", last_nudged_at=None, kind="commitment",
-                    due=None, created_at=None):
+                    due=None, created_at=None, snooze_until=0):
         conn = scanner.connect()
         try:
             cur = conn.execute(
                 "INSERT INTO items(kind, topic, text, evidence, due, explicit,"
-                " session_id, created_at, status, last_nudged_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                " session_id, created_at, status, last_nudged_at, snooze_until)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (kind, topic, "text", "evidence", due, 1, "s1",
-                 created_at or scanner.time.time(), status, last_nudged_at),
+                 created_at or scanner.time.time(), status, last_nudged_at, snooze_until),
             )
             conn.commit()
             return cur.lastrowid
@@ -235,39 +235,222 @@ class TestGateCandidateFiltering(PulseLiteTestCase):
         self.assertIn("22", json.dumps(trips[0]))
 
     def test_cooldown_excludes_recently_nudged_theme(self):
-        self.insert_item(topic="hawaii food", status="delivered",
-                         last_nudged_at=NOW_DT.timestamp())
-        items = [make_item(31, "hawaii trip"), make_item(32, "home studio")]
+        self.insert_item(topic="hawaii trip", status="delivered",
+                         last_nudged_at=scanner.time.time())
+        items = [make_item(31, "hawaii trip planning"), make_item(32, "home studio")]
         _, fake = self.gate(items)
         ctx = fake.candidates()
         topics = [c.get("topic") for c in ctx["candidates"]]
-        self.assertNotIn("hawaii trip", topics)  # word-overlap with "hawaii food"
+        # High overlap with the nudged topic ("hawaii trip") still cools down.
+        self.assertNotIn("hawaii trip planning", topics)
         self.assertIn("home studio", topics)
-        self.assertIn("hawaii food", ctx["recently_nudged_topics"])
+        self.assertIn("hawaii trip", ctx["recently_nudged_topics"])
+
+    def test_single_word_overlap_does_not_cool_down_distinct_subtopic(self):
+        for nudged in ("hawaii trip", "immich client", "baby website"):
+            self.insert_item(topic=nudged, status="delivered",
+                             last_nudged_at=scanner.time.time())
+        items = [
+            make_item(71, "hawaii weather"),
+            make_item(72, "hawaii food"),
+            make_item(73, "rustich client"),
+            make_item(74, "baby svg"),
+            make_item(75, "hawaii trip"),  # same topic: still cooled down
+        ]
+        _, fake = self.gate(items)
+        topics = [c.get("topic") for c in fake.candidates()["candidates"]]
+        self.assertIn("hawaii weather", topics)
+        self.assertIn("hawaii food", topics)
+        self.assertIn("rustich client", topics)
+        self.assertIn("baby svg", topics)
+        self.assertNotIn("hawaii trip", topics)
+
+    def test_one_word_topic_does_not_cool_down_longer_subtopic(self):
+        self.insert_item(topic="hawaii", status="delivered",
+                         last_nudged_at=scanner.time.time())
+        items = [make_item(81, "hawaii trip"), make_item(82, "hawaii")]
+        _, fake = self.gate(items)
+        topics = [c.get("topic") for c in fake.candidates()["candidates"]]
+        # One shared token must not block, but the identical topic still does.
+        self.assertIn("hawaii trip", topics)
+        self.assertNotIn("hawaii", topics)
+
+    def test_non_ascii_topics_cool_down_only_on_matching_tokens(self):
+        self.insert_item(topic="東京 hotel", status="delivered",
+                         last_nudged_at=scanner.time.time())
+        self.insert_item(topic="कुल", status="delivered",
+                         last_nudged_at=scanner.time.time())
+        items = [make_item(91, "東京 hotel"), make_item(92, "京都 hotel"),
+                 make_item(93, "कुल"), make_item(94, "काल")]
+        _, fake = self.gate(items)
+        topics = [c.get("topic") for c in fake.candidates()["candidates"]]
+        self.assertNotIn("東京 hotel", topics)  # exact non-ASCII topic cools down
+        self.assertIn("京都 hotel", topics)  # sharing only "hotel" does not
+        self.assertNotIn("कुल", topics)  # exact match cools down
+        # काल differs only by a combining vowel sign; that mark is part of
+        # the token, so this is a different topic, not a cool-down match.
+        self.assertIn("काल", topics)
+
+    def test_symbol_topics_distinguish_attached_symbols(self):
+        self.insert_item(topic="C++", status="delivered",
+                         last_nudged_at=scanner.time.time())
+        fire = "\U0001F525"  # 🔥
+        drop = "\U0001F4A7"  # 💧
+        self.insert_item(topic=fire, status="delivered",
+                         last_nudged_at=scanner.time.time())
+        items = [make_item(95, "C++"), make_item(96, "C#"),
+                 make_item(97, fire), make_item(98, drop),
+                 make_item(99, "C")]
+        _, fake = self.gate(items)
+        topics = [c.get("topic") for c in fake.candidates()["candidates"]]
+        self.assertNotIn("C++", topics)  # exact match cools down
+        self.assertIn("C#", topics)  # '+' vs '#': different topics, not {"c"}
+        self.assertIn("C", topics)  # the bare letter is yet another topic
+        self.assertNotIn(fire, topics)  # identical emoji-only topic cools down
+        self.assertIn(drop, topics)
+
+    def test_shared_or_attached_emoji_does_not_change_the_topic(self):
+        fire = "\U0001F525"
+        plane = "\u2708\ufe0f"  # ✈️ (symbol + variation selector)
+        self.insert_item(topic=f"hawaii trip {fire}", status="delivered",
+                         last_nudged_at=scanner.time.time())
+        self.insert_item(topic=f"hawaii tour{plane}", status="delivered",
+                         last_nudged_at=scanner.time.time())
+        items = [make_item(101, f"hawaii weather {fire}"),
+                 make_item(102, "hawaii tour"),
+                 make_item(103, f"hawaii trip {fire}")]
+        _, fake = self.gate(items)
+        topics = [c.get("topic") for c in fake.candidates()["candidates"]]
+        # A shared decorative emoji is not a second shared word.
+        self.assertIn(f"hawaii weather {fire}", topics)
+        # An emoji attached to a word does not fuse into/break the token:
+        # same words as the nudged topic, so it still cools down.
+        self.assertNotIn("hawaii tour", topics)
+        self.assertNotIn(f"hawaii trip {fire}", topics)  # exact match
 
     def test_due_today_overrides_cooldown(self):
-        self.insert_item(topic="hawaii food", status="delivered",
-                         last_nudged_at=NOW_DT.timestamp())
-        items = [make_item(41, "hawaii trip", due=DAY)]
+        self.insert_item(topic="hawaii trip", status="delivered",
+                         last_nudged_at=scanner.time.time())
+        items = [make_item(41, "hawaii trip planning", due=DAY)]
         result, fake = self.gate(items)
         topics = [c.get("topic") for c in fake.candidates()["candidates"]]
-        self.assertIn("hawaii trip", topics)
+        self.assertIn("hawaii trip planning", topics)
         self.assertEqual(result["status"], "ok")
 
     def test_cooldown_expires_after_window(self):
-        self.insert_item(topic="hawaii food", status="delivered",
-                         last_nudged_at=NOW_DT.timestamp() - 8 * 86400)
+        # Same topic as the candidate: it is the window, not the
+        # single-word non-match, that lets this back through.
+        self.insert_item(topic="hawaii trip", status="delivered",
+                         last_nudged_at=scanner.time.time() - 8 * 86400)
         items = [make_item(51, "hawaii trip")]
         _, fake = self.gate(items)
         topics = [c.get("topic") for c in fake.candidates()["candidates"]]
         self.assertIn("hawaii trip", topics)
 
     def test_all_filtered_means_no_llm_call(self):
-        self.insert_item(topic="hawaii food", status="delivered",
-                         last_nudged_at=NOW_DT.timestamp())
+        self.insert_item(topic="hawaii trip", status="delivered",
+                         last_nudged_at=scanner.time.time())
         result, fake = self.gate([make_item(61, "hawaii trip")])
         self.assertEqual(result["status"], "empty")
         self.assertEqual(fake.calls, [])
+
+
+class TestDistinctItemPool(PulseLiteTestCase):
+    def test_duplicates_do_not_starve_older_distinct_topic(self):
+        oahu_id = self.insert_item(topic="oahu food")
+        hawaii_ids = [self.insert_item(topic="hawaii trip") for _ in range(9)]
+        # The old pre-dedup slice held only duplicates of the newest topic.
+        self.assertEqual({i["topic"] for i in scanner.recent_items(limit=8)},
+                         {"hawaii trip"})
+
+        distinct = scanner.recent_distinct_items(limit=8)
+        self.assertEqual([i["topic"] for i in distinct],
+                         ["hawaii trip", "oahu food"])
+        # Newest duplicate per topic is the representative kept.
+        self.assertEqual(distinct[0]["id"], hawaii_ids[-1])
+        self.assertEqual(distinct[1]["id"], oahu_id)
+
+    def test_distinct_topic_reaches_gate_candidates(self):
+        oahu_id = self.insert_item(topic="oahu food")
+        for _ in range(9):
+            self.insert_item(topic="hawaii trip")
+        fake = FakeAux({
+            "send": True, "score": 8, "chosen_index": 1,
+            "reason": "ok", "message": "How did the Oahu food planning go?",
+        })
+        fake.install()
+        digest = scanner.build_digest(limit=8, serendipity_enabled=False)
+        topics = [c.get("topic") for c in fake.candidates()["candidates"]]
+        self.assertEqual(topics, ["hawaii trip", "oahu food"])
+        self.assertEqual(digest["status"], "ok")
+        self.assertEqual(digest["item_ids"], [oahu_id])
+
+    def test_snoozed_newest_does_not_hide_older_eligible_same_topic(self):
+        due_id = self.insert_item(topic="road trip", due=DAY)
+        self.insert_item(topic="road trip",
+                         snooze_until=scanner.time.time() + 86400)
+        # A topic whose only items are snoozed is not a gate candidate either.
+        self.insert_item(topic="snoozed only",
+                         snooze_until=scanner.time.time() + 86400)
+        distinct = scanner.recent_distinct_items(limit=8)
+        # Snoozing is per-item and the gate drops snoozed rows before
+        # deduping: the older unsnoozed (due-today) row represents the topic.
+        self.assertEqual([i["id"] for i in distinct], [due_id])
+
+    def test_mixed_padding_and_case_variants_collapse_like_the_gate(self):
+        oahu_id = self.insert_item(topic="oahu food")
+        # Variants that are one topic to Python's strip().lower() but were
+        # several to SQL lower(trim(...)): tabs, NBSP, ASCII spaces, case.
+        variants = ("hawaii trip", "\thawaii trip", " hawaii trip\t",
+                    "HAWAII TRIP", "\xa0hawaii trip\xa0", "Hawaii Trip")
+        for index in range(9):
+            self.insert_item(topic=variants[index % len(variants)])
+        distinct = scanner.recent_distinct_items(limit=8)
+        self.assertEqual([i["id"] for i in distinct[1:]], [oahu_id])
+        self.assertEqual(len(distinct), 2)
+
+    def test_writes_between_pages_do_not_shift_the_pool(self):
+        oahu_id = self.insert_item(topic="oahu food")
+        for _ in range(10):
+            self.insert_item(topic="hawaii trip")
+        empty_id = self.insert_item(topic="")
+        for _ in range(63):
+            self.insert_item(topic="hawaii trip")
+        # The empty-topic row is the oldest row of the first 64-row page.
+        # Inserting a newer row after page 1 shifts an OFFSET window by one
+        # and would repeat that boundary row; keyset paging must not.
+        real_recent_items = scanner.recent_items
+        calls = {"count": 0}
+
+        def inserting_recent_items(*args, **kwargs):
+            result = real_recent_items(*args, **kwargs)
+            calls["count"] += 1
+            if calls["count"] == 1:
+                self.insert_item(topic="hawaii trip")
+            return result
+
+        with patch.object(scanner, "recent_items",
+                          side_effect=inserting_recent_items):
+            distinct = scanner.recent_distinct_items(limit=8)
+        ids = [i["id"] for i in distinct]
+        self.assertEqual(len(ids), len(set(ids)))  # no boundary row repeated
+        self.assertEqual(ids.count(empty_id), 1)
+        self.assertIn(oahu_id, ids)  # older distinct topic not skipped
+
+    def test_plain_digest_keeps_individual_rows(self):
+        ids = [self.insert_item(topic="road trip") for _ in range(2)]
+        snoozed_id = self.insert_item(
+            topic="road trip", snooze_until=scanner.time.time() + 86400)
+        digest = scanner.build_digest(limit=8, organic=False)
+        # The plain fallback lists rows as stored (including snoozed rows);
+        # topic dedupe is scoped to the organic candidate pool.
+        self.assertEqual(digest["item_ids"], [snoozed_id, *reversed(ids)])
+
+    def test_empty_topic_never_collides_with_literal_topic(self):
+        empty_id = self.insert_item(topic="")
+        literal_id = self.insert_item(topic=f"__item__:{empty_id}")
+        distinct = scanner.recent_distinct_items(limit=8)
+        self.assertEqual([i["id"] for i in distinct], [literal_id, empty_id])
 
 
 class TestJevGate(unittest.TestCase):
