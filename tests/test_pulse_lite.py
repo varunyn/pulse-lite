@@ -934,5 +934,168 @@ class TestGatewayScheduler(PulseLiteTestCase):
         self.assertEqual(events, ["enter", "tick", "exit"])
 
 
+class TestIssue1Fixes(PulseLiteTestCase):
+    def setUp(self):
+        super().setUp()
+        self._prev_export = scanner.export_messages
+        self._prev_ctx = pkg._CTX
+        self._prev_verify = pkg.ROUTE_VERIFY_SECONDS
+        self._prev_build = scanner.build_digest
+        pkg.ROUTE_VERIFY_SECONDS = 0.2
+
+    def tearDown(self):
+        scanner.export_messages = self._prev_export
+        pkg._CTX = self._prev_ctx
+        pkg.ROUTE_VERIFY_SECONDS = self._prev_verify
+        scanner.build_digest = self._prev_build
+        super().tearDown()
+
+    def test_short_two_message_exchange_is_scanned(self):
+        conn = scanner.connect()
+        try:
+            with conn:
+                conn.execute("INSERT INTO dirty(session_id, ended_at) VALUES('s-short', 100.0)")
+        finally:
+            conn.close()
+
+        scanner.export_messages = lambda _sid: ([
+            {"role": "user", "content": "I need to renew my passport on Friday."},
+            {"role": "assistant", "content": "Good luck with the passport renewal!"},
+        ], True)
+
+        aux = types.ModuleType("agent.auxiliary_client")
+        aux.call_llm = lambda **_kw: {"choices": [{"message": {"content": json.dumps({"items": [{
+            "kind": "commitment",
+            "topic": "passport",
+            "text": "Renew passport on Friday",
+            "evidence": "I need to renew my passport on Friday.",
+            "due": "2026-12-11",
+            "explicit": True,
+        }]})}}]}
+        with patch.dict(sys.modules, {"agent": types.ModuleType("agent"), "agent.auxiliary_client": aux}):
+            res = scanner.scan_session("s-short")
+
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(len(res["items"]), 1)
+
+    def test_single_or_assistant_only_session_is_too_short(self):
+        for sid, msgs in (
+            ("s-one", [{"role": "user", "content": "hi"}]),
+            ("s-asst", [
+                {"role": "assistant", "content": "hello"},
+                {"role": "assistant", "content": "anything else?"},
+            ]),
+        ):
+            with self.subTest(sid=sid):
+                scanner.export_messages = lambda _sid, m=msgs: (m, True)
+                res = scanner.scan_session(sid)
+                self.assertEqual(res["status"], "too_short")
+
+    def test_tick_and_nudge_use_effective_injection_permission(self):
+        config = Path(self.tmp) / "config.yaml"
+        config.write_text(
+            "plugins:\n  entries:\n    pulse-lite:\n      allow_gateway_injection: true\n",
+            encoding="utf-8",
+        )
+        scanner.set_home("agent:daily:local:dm:s1")
+        scanner._chicago_now = lambda: NOW_DT
+        scanner.build_digest = lambda **_kw: {
+            "status": "ok", "count": 1, "text": "Passport reminder",
+            "item_ids": [], "score": 9,
+        }
+
+        pkg._CTX = types.SimpleNamespace(
+            inject_message=lambda *a, **k: False,
+            _gateway_injection_allowed=lambda: False,
+        )
+        tick_res = scanner.tick(
+            inject=pkg._make_injector(),
+            allow_bot_chat_fallback=False,
+            spontaneous_jitter=False,
+        )
+        self.assertEqual(tick_res["status"], "deferred")
+        self.assertIs(tick_res["injection_allowed"], False)
+        self.assertIn("allow_gateway_injection", tick_res["detail"])
+
+        nudge_res = pkg._do_nudge()
+        self.assertEqual(nudge_res["status"], "permission_denied")
+        self.assertIn("allow_gateway_injection", nudge_res["detail"])
+
+        # Local config can disagree with an effective managed profile overlay.
+        config.write_text("plugins:\n  enabled: [pulse-lite]\n", encoding="utf-8")
+        pkg._CTX._gateway_injection_allowed = lambda: True
+        nudge_res = pkg._do_nudge()
+        self.assertEqual(nudge_res["status"], "not_live")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            pkg._handle_cli(types.SimpleNamespace(pulselite_command="status", json=True))
+        self.assertIs(json.loads(buf.getvalue())["injection_allowed"], True)
+
+        pkg._CTX._gateway_injection_allowed = Mock(side_effect=RuntimeError("config unavailable"))
+        tick_res = scanner.tick(
+            inject=pkg._make_injector(),
+            allow_bot_chat_fallback=False,
+            spontaneous_jitter=False,
+        )
+        self.assertEqual(tick_res["status"], "deferred")
+        self.assertNotIn("injection_allowed", tick_res)
+
+    def test_injector_frames_nudge_to_prevent_role_confusion(self):
+        key = "agent:daily:local:dm:s1"
+        scanner.set_home(key)
+        captured = []
+        conn = sqlite3.connect(str(Path(self.tmp) / "state.db"))
+        try:
+            conn.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY, session_key TEXT)")
+            conn.execute("CREATE TABLE messages(session_id TEXT, role TEXT, content TEXT)")
+            conn.execute("INSERT INTO sessions VALUES('s1', ?)", (key,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        def fake_inject(payload, session_key=""):
+            captured.append((payload, session_key))
+            c = sqlite3.connect(str(Path(self.tmp) / "state.db"))
+            try:
+                c.execute("INSERT INTO messages VALUES('s1', 'user', ?)", (payload,))
+                c.commit()
+            finally:
+                c.close()
+            return True
+
+        pkg._CTX = types.SimpleNamespace(inject_message=fake_inject)
+        injector = pkg._make_injector()
+        self.assertTrue(injector("Hey, you mentioned renewing your passport today."))
+        self.assertEqual(len(captured), 1)
+        payload, sent_key = captured[0]
+        self.assertEqual(sent_key, key)
+        self.assertIn("addressed to the user, not to you", payload)
+        self.assertIn("Hey, you mentioned renewing your passport today.", payload)
+
+    def test_scan_excludes_synthetic_nudge_exchange_but_keeps_real_short_chat(self):
+        messages = [
+            {"role": "user", "content": scanner.format_gateway_nudge("Check your passport")},
+            {"role": "assistant", "content": "I should phrase this naturally."},
+            {"role": "assistant", "content": "You may want to check your passport today."},
+            {"role": "user", "content": "Actually, I renewed it this morning."},
+            {"role": "assistant", "content": "Great, that's done."},
+        ]
+        scanner.export_messages = lambda _sid: (messages, True)
+        captured = []
+        aux = types.ModuleType("agent.auxiliary_client")
+        def call_llm(**kw):
+            captured.append(kw["messages"][0]["content"])
+            return {"choices": [{"message": {"content": '{"items": []}'}}]}
+        aux.call_llm = call_llm
+        with patch.dict(sys.modules, {"agent": types.ModuleType("agent"), "agent.auxiliary_client": aux}):
+            res = scanner.scan_session("s-nudge-exchange")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["messages"], 2)
+        self.assertIn("Actually, I renewed it this morning.", captured[0])
+        self.assertNotIn("Check your passport", captured[0])
+        self.assertNotIn("You may want to check", captured[0])
+        self.assertNotIn("phrase this naturally", captured[0])
+
+
 if __name__ == "__main__":
     unittest.main()

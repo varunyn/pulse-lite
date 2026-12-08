@@ -19,6 +19,7 @@ import re
 import sqlite3
 import subprocess
 import time
+from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -28,6 +29,26 @@ TRANSCRIPT_CHARS = 24000
 EXPORT_TIMEOUT = 30
 MAX_ITEMS = 6
 SCHEMA_VERSION = 1
+MIN_SCAN_MESSAGES = 2
+
+INJECTION_PERMISSION_DETAIL = (
+    "Gateway injection permission denied. Enable "
+    "plugins.entries.pulse-lite.allow_gateway_injection for this profile."
+)
+_GATEWAY_NUDGE_PREFIX = (
+    "[System proactive nudge from pulse-lite — deliver or adapt this brief "
+    "reminder for the user in your own voice. It is addressed to the user, not to you.]\n\n"
+)
+
+
+class InjectionOutcome(Enum):
+    DELIVERED = "delivered"
+    UNAVAILABLE = "unavailable"
+    PERMISSION_DENIED = "permission_denied"
+
+    def __bool__(self) -> bool:
+        return self is InjectionOutcome.DELIVERED
+
 
 KINDS = ("commitment", "promise", "watch", "curiosity")
 
@@ -228,6 +249,29 @@ def _transcript(messages: List[Dict[str, str]], limit: int) -> str:
     return text
 
 
+def format_gateway_nudge(text: str) -> str:
+    """Frame the injected reminder and identify it to the scanner as synthetic input."""
+    return f"{_GATEWAY_NUDGE_PREFIX}{text}"
+
+
+def _exclude_gateway_nudges(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop the nudge and assistant output until the next genuine user message."""
+    kept: List[Dict[str, Any]] = []
+    in_synthetic_turn = False
+    for message in messages:
+        role = message.get("role")
+        content = str(message.get("content") or "")
+        if role == "user" and content.startswith(_GATEWAY_NUDGE_PREFIX):
+            in_synthetic_turn = True
+            continue
+        if role == "user":
+            in_synthetic_turn = False
+        if in_synthetic_turn and role == "assistant":
+            continue
+        kept.append(message)
+    return kept
+
+
 def _extract_text(response: Any) -> str:
     if response is None:
         return ""
@@ -296,6 +340,13 @@ def _scan_state(conn: sqlite3.Connection, session_id: str) -> tuple[Optional[flo
     ).fetchone()
 
 
+def _has_user_message(messages: List[Dict[str, Any]]) -> bool:
+    return any(
+        m.get("role") == "user" and bool(str(m.get("content") or "").strip())
+        for m in messages
+    )
+
+
 def scan_session(
     session_id: str, *, transcript_chars: int = TRANSCRIPT_CHARS,
     expected_ended_at: Optional[float] = None,
@@ -316,7 +367,8 @@ def scan_session(
     if not exported:
         return {"status": "export_error", "session_id": session_id,
                 "detail": "transcript export failed; dirty row kept for retry"}
-    too_short = len(messages) < 4
+    messages = _exclude_gateway_nudges(messages)
+    too_short = len(messages) < MIN_SCAN_MESSAGES or not _has_user_message(messages)
     items = []
     if not too_short:
         transcript = _transcript(messages, transcript_chars)
@@ -442,7 +494,8 @@ def push_configured() -> bool:
     return bool(key) and _relay_url_usable(url)
 
 
-def status() -> Dict[str, Any]:
+def status(*, permission_allowed: Optional[bool] = None) -> Dict[str, Any]:
+    allowed = injection_allowed() if permission_allowed is None else permission_allowed
     try:
         conn = connect()
         try:
@@ -455,10 +508,10 @@ def status() -> Dict[str, Any]:
             conn.close()
     except Exception:  # noqa: BLE001
         return {"dirty": 0, "open_items": 0, "scans": 0, "home": None,
-                "injection_allowed": injection_allowed(), "push_configured": push_configured()}
+                "injection_allowed": allowed, "push_configured": push_configured()}
     return {"dirty": dirty, "open_items": open_items, "scans": scans,
             "home": {"session_key": home_row[0][:12] + "…", "set_at": home_row[1]} if home_row else None,
-            "injection_allowed": injection_allowed(), "push_configured": push_configured()}
+            "injection_allowed": allowed, "push_configured": push_configured()}
 
 
 def set_home(session_key: str) -> Dict[str, Any]:
@@ -897,7 +950,8 @@ def tick(
         return {"status": "capped", "detail": f"daily home cap reached ({day})",
                 "scanned": scanned}
     try:
-        accepted = bool(inject(digest["text"]))
+        injection_outcome = inject(digest["text"])
+        accepted = bool(injection_outcome)
     except Exception as exc:  # noqa: BLE001
         # An exception leaves the injector's outcome unknown. Keep the slot spent.
         logger.exception("pulse-lite: tick inject failed")
@@ -961,9 +1015,14 @@ def tick(
                 logger.exception("pulse-lite: release push fallback slot failed")
                 return {"status": "error", "detail": "store: release push slot failed",
                         "scanned": scanned}
+        denied = injection_outcome is InjectionOutcome.PERMISSION_DENIED
+        permission_diagnostic = {"injection_allowed": False} if denied else {}
         if not allow_bot_chat_fallback:
-            return {"status": "deferred", "detail": "home injection unavailable",
-                    "scanned": scanned}
+            return {
+                "status": "deferred",
+                "detail": INJECTION_PERMISSION_DETAIL if denied else "home injection unavailable",
+                "scanned": scanned, **permission_diagnostic,
+            }
         try:
             conn = connect()
             try:
@@ -979,10 +1038,15 @@ def tick(
         except Exception as exc:  # noqa: BLE001
             logger.exception("pulse-lite: record fallback nudge failed")
             return {"status": "error", "detail": f"store: {exc}"[:200], "scanned": scanned}
-        return {"status": "not_live",
-                "detail": "home chat has no live session; deliver the digest on the fallback channel",
-                "digest": digest["text"], "item_ids": digest.get("item_ids") or [],
-                "score": digest.get("score"), "scanned": scanned}
+        return {
+            "status": "not_live",
+            "detail": (
+                f"{INJECTION_PERMISSION_DETAIL} Deliver the digest on the fallback channel."
+                if denied else "home chat has no live session; deliver the digest on the fallback channel"
+            ),
+            "digest": digest["text"], "item_ids": digest.get("item_ids") or [],
+            "score": digest.get("score"), "scanned": scanned, **permission_diagnostic,
+        }
     try:
         conn = connect()
         try:

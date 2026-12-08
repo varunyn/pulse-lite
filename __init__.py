@@ -132,11 +132,15 @@ def _do_nudge(limit: int = 3) -> Dict[str, Any]:
         return {"status": "no_ctx", "digest": digest["text"]}
     try:
         injector = _make_injector()
-        accepted = bool(injector(digest["text"])) if injector else False
+        outcome = injector(digest["text"]) if injector else scanner.InjectionOutcome.UNAVAILABLE
     except Exception as exc:  # noqa: BLE001
         logger.exception("pulse-lite: inject failed")
         return {"status": "error", "detail": str(exc)[:200], "digest": digest["text"]}
-    if not accepted:
+    if not outcome:
+        if outcome is scanner.InjectionOutcome.PERMISSION_DENIED:
+            return {"status": "permission_denied",
+                    "detail": scanner.INJECTION_PERMISSION_DETAIL,
+                    "digest": digest["text"]}
         return {"status": "not_live",
                 "detail": "home chat has no live session; fall back to Bot Chat",
                 "digest": digest["text"]}
@@ -191,6 +195,15 @@ def _transcript_contains(session_key: str, needle: str) -> bool:
         return True
 
 
+def _effective_injection_allowed(ctx: Any) -> Optional[bool]:
+    """Ask Hermes for the plugin's effective permission, including managed settings."""
+    try:
+        checker = getattr(ctx, "_gateway_injection_allowed", None)
+        return checker() if callable(checker) else None
+    except Exception:  # noqa: BLE001 - diagnostics must not interrupt delivery fallback
+        return None
+
+
 def _make_injector():
     """A home-chat injector bound to this plugin's context, or None outside a host process.
 
@@ -201,23 +214,27 @@ def _make_injector():
     is seen as offline and the push/Bot Chat fallback fires instead of a false
     “delivered”.
     """
-    if _CTX is None:
+    ctx = _CTX
+    if ctx is None:
         return None
     from . import scanner
     key = scanner.get_home() or ""
 
-    def _inject(text: str) -> bool:
-        if not bool(_CTX.inject_message(text, session_key=key)):
-            return False
+    def _inject(text: str) -> scanner.InjectionOutcome:
+        if not ctx.inject_message(scanner.format_gateway_nudge(text), session_key=key):
+            if _effective_injection_allowed(ctx) is False:
+                logger.warning("pulse-lite: %s", scanner.INJECTION_PERMISSION_DETAIL)
+                return scanner.InjectionOutcome.PERMISSION_DENIED
+            return scanner.InjectionOutcome.UNAVAILABLE
         deadline = time.monotonic() + ROUTE_VERIFY_SECONDS
         while True:
             if _transcript_contains(key, text[:80]):
-                return True
+                return scanner.InjectionOutcome.DELIVERED
             if time.monotonic() >= deadline:
                 logger.warning(
                     "pulse-lite: injection accepted but not routed to the home chat; treating as offline"
                 )
-                return False
+                return scanner.InjectionOutcome.UNAVAILABLE
             time.sleep(0.25)
 
     return _inject
@@ -322,7 +339,7 @@ def _slash(raw_args: str = "") -> str:
         return f"Pulse-lite: noted '{words[0]}' feedback" + (f" for '{topic}'." if topic else ".")
     try:
         from . import scanner
-        info = scanner.status()
+        info = scanner.status(permission_allowed=_effective_injection_allowed(_CTX))
     except Exception as exc:  # noqa: BLE001
         return f"pulse-lite: {exc}"
     home = "set" if info.get("home") else "not set (run /pulselite home here)"
@@ -512,7 +529,7 @@ def _handle_cli(args) -> None:
                          vault_include_paths=_cfg_string_list("vault_include_paths"),
                          inject=None), default=str) + "\n")
         return
-    payload = scanner.status()
+    payload = scanner.status(permission_allowed=_effective_injection_allowed(_CTX))
     sys.stdout.write(json.dumps(payload) + "\n")
 
 

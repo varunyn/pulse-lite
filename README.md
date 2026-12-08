@@ -30,7 +30,16 @@ mkdir -p ~/.hermes/plugins/pulse-lite
 cp plugin.yaml __init__.py scanner.py serendipity.py ~/.hermes/plugins/pulse-lite/
 ```
 
-Enable `pulse-lite` in your profile's `config.yaml` under `plugins.enabled`, then restart the Hermes gateway.
+Enable `pulse-lite` in your profile's `config.yaml` under `plugins.enabled` and grant gateway injection permission so it can deliver nudges into your live home chat, then restart the Hermes gateway:
+
+```yaml
+plugins:
+  enabled:
+    - pulse-lite
+  entries:
+    pulse-lite:
+      allow_gateway_injection: true
+```
 
 In the chat where you want proactive nudges delivered first, run:
 
@@ -46,7 +55,7 @@ If you prefer an external cron job instead, set `scheduler_enabled: false` and c
 
 ## Configuration
 
-Set these options in `config.yaml` under `plugins.entries.pulse-lite.settings`.
+Set `allow_gateway_injection: true` under `plugins.entries.pulse-lite` (required by Hermes for home-chat delivery) and configure plugin options under `plugins.entries.pulse-lite.settings`.
 
 | Key | Default | Description |
 | --- | --- | --- |
