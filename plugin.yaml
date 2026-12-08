@@ -1,0 +1,25 @@
+name: pulse-lite
+version: 0.1.0
+description: "Pulse-lite: organic serendipity & follow-up engine. Mines ended sessions, Mnemosyne memories, and Obsidian vault signals; uses a cheap decision gate to send at most five natural, non-cron nudges per day (never 22:00-07:00), with a per-topic cooldown so the same theme is not repeated."
+author: daily
+license: MIT
+manifest_version: 2
+provides_hooks:
+  - on_session_end
+provides_tools:
+  - pulselite_nudge
+  - pulselite_tick
+config_schema:
+  enabled: {type: bool, default: true, description: "Master switch for marking sessions dirty"}
+  transcript_chars: {type: int, default: 24000, description: "Max transcript chars read per scan (tail)"}
+  min_score: {type: int, default: 7, description: "Minimum decision-gate score (1-10) required to send a nudge"}
+  jev_gate_enabled: {type: bool, default: false, description: "Use the installed Hermes JEV toolkit for decisions and call the auxiliary writer only when a candidate clears the gate"}
+  max_nudges_per_day: {type: int, default: 5, description: "Max nudges per day per channel"}
+  allow_bot_chat_fallback: {type: bool, default: true, description: "Fall back to the cron Bot Chat when scheduled home injection is unavailable"}
+  allow_push_fallback: {type: bool, default: true, description: "When the home chat has no live session, send the nudge to the phone via the Hermes push platform (tried before the Bot Chat fallback)"}
+  serendipity_enabled: {type: bool, default: true, description: "Enable Mnemosyne + Vault serendipity matching"}
+  vault_path: {type: string, default: null, description: "Optional path to the Obsidian/Markdown vault directory; unset/null probes HERMES_VAULT_DIR, /vault, or ./Hermes-Vault"}
+  vault_include_paths: {type: array, default: null, description: "Optional relative Vault file/folder allowlist; unset/null scans all Markdown notes in the Vault, [] disables Vault signals"}
+  spontaneous_jitter: {type: bool, default: true, description: "Pick a random daily time window (08:30-20:30) before running the decision gate"}
+  scheduler_enabled: {type: bool, default: true, description: "Run an in-gateway background timer so ticks use zero outer-agent tokens"}
+  scheduler_interval_minutes: {type: int, default: 20, description: "Minutes between in-gateway scheduled ticks (5-1440)"}

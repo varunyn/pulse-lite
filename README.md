@@ -1,0 +1,103 @@
+# hermes-pulse-lite
+
+An organic **serendipity and follow-up plugin** for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
+
+Most proactive agent plugins act like a todo-list cron job (`1. [promise] ...`). `pulse-lite` is built around a different idea: **high-bar, memory-grounded proactivity** powered by a cheap auxiliary model. It mines ended sessions for both follow-ups and *curiosities*, cross-pollinates them with dormant memories (Mnemosyne + past chats) and fresh local notes (Obsidian Vault), and stays silent unless a decision gate decides something is genuinely worth bringing up right now.
+
+## How it works
+
+1. **Passive capture (`on_session_end`)** — Marks ended non-cron sessions dirty in a local SQLite database (`<HERMES_HOME>/pulse-lite/pulse-lite.db`).
+2. **Cheap extraction (`scanner.py`)** — Exports dirty transcripts via `hermes sessions export` and runs one `call_llm(task="compression")` call to extract:
+   - `commitment` (user will do)
+   - `promise` (Hermes will do)
+   - `watch` (tell me when X changes)
+   - `curiosity` (topics, books, tools, shows, or open questions the user cared about)
+   along with a short `topic` tag and verbatim `evidence` quote.
+3. **Serendipity & decision gate (`serendipity.py`)** — Combines open items with:
+   - Dormant **Mnemosyne** memories (`MNEMOSYNE_URL` HTTP API or read-only `mnemosyne.db` fallback)
+   - Older non-cron **session titles** from `state.db`
+   - Recent **Obsidian Vault** signals (Markdown notes in your configured `vault_path`, optionally scoped with `vault_include_paths`)
+   
+   One auxiliary-LLM gate scores candidates on timeliness, novelty, and user feedback (`liked` / `meh` / `snooze`), returning `send: false` (silence) unless it clears `min_score` (default `7/10`). When it does speak, it writes a single natural, grounded message.
+4. **Quiet-hours & daily cap** — Never delivers during quiet hours (`22:00–07:00 America/Chicago`), enforces up to `max_nudges_per_day` (default `5`) nudges per day per channel (home chat and fallback) spaced via `spontaneous_jitter` (`08:30–20:30`), and still scans dirty sessions even after today's delivery cap is spent.
+
+## Installation
+
+Copy this directory into your Hermes plugins folder (either root `<HERMES_HOME>/plugins/pulse-lite` or profile-specific `<HERMES_HOME>/profiles/<profile>/plugins/pulse-lite`), excluding `.git/`:
+
+```bash
+mkdir -p ~/.hermes/plugins/pulse-lite
+cp plugin.yaml __init__.py scanner.py serendipity.py ~/.hermes/plugins/pulse-lite/
+```
+
+Enable `pulse-lite` in your profile's `config.yaml` under `plugins.enabled`, then restart the Hermes gateway.
+
+In the chat where you want proactive nudges delivered first, run:
+
+```text
+/pulselite home
+```
+
+### Scheduled pass (in-gateway by default)
+
+When loaded inside a live Hermes gateway (`scheduler_enabled: true`, the default), `pulse-lite` runs its own lightweight background timer every `scheduler_interval_minutes` (default `20`) and calls `tick()` directly in-process with **zero outer-agent tokens**.
+
+If you prefer an external cron job instead, set `scheduler_enabled: false` and create a cron job with `enabled_toolsets: ["pulse-lite"]` that calls `pulselite_tick` with `limit: 3`, forwarding `digest` verbatim only for `not_live` when Bot Chat fallback is enabled and replying `[SILENT]` otherwise.
+
+## Configuration
+
+Set these options in `config.yaml` under `plugins.entries.pulse-lite.settings`.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `enabled` | `true` | Master switch for `on_session_end` dirty marking |
+| `transcript_chars` | `24000` | Max tail characters read per session scan |
+| `min_score` | `7` | Minimum decision-gate score (`1–10`) required to send |
+| `max_nudges_per_day` | `5` | Max nudges per day per channel |
+| `spontaneous_jitter` | `true` | Pick a random daily time window (`08:30–20:30`) before running the decision gate |
+| `jev_gate_enabled` | `false` | Use the profile's installed `hermes-jev` plugin to choose a candidate. The existing auxiliary model writes only when JEV finds a candidate worth sending. |
+| `serendipity_enabled` | `true` | Enable Mnemosyne + Vault + past-session cross-pollination |
+| `vault_path` | unset | Optional path to your Obsidian/Markdown vault directory. Unset or `null` probes `HERMES_VAULT_DIR`, `/vault`, and `./Hermes-Vault`. |
+| `vault_include_paths` | unset | Optional allowlist of Vault-relative files/folders. Unset or `null` scans all non-hidden Markdown notes in the Vault; `[]` disables Vault signals; e.g. `["Projects/Hawaii"]` scopes signals to that folder. |
+| `allow_bot_chat_fallback` | `true` | Set to `false` to keep scheduled nudges in the configured home chat. |
+| `allow_push_fallback` | `true` | When the home chat has no live session, send the nudge to the phone via the Hermes `push` platform (mobile-app connector or legacy push plugin) before the Bot Chat fallback; no-op when push is not configured. |
+| `scheduler_enabled` | `true` | Run an in-gateway background timer (zero outer-agent tokens) |
+| `scheduler_interval_minutes` | `20` | Minutes between in-gateway scheduled ticks (`5–1440`) |
+
+Environment variables (optional):
+- `MNEMOSYNE_URL` (default `http://127.0.0.1:8765`)
+- `HERMES_VAULT_DIR` (default `/vault`, also probes `./Hermes-Vault`)
+- `HERMES_CLI` (override path to `hermes` binary for `sessions export`)
+
+## Commands & Tools
+
+- **Slash command (`/pulselite`)**:
+  - `/pulselite` — status (dirty queue, open items, scans, home chat)
+  - `/pulselite home` — bind current chat as the primary delivery target
+  - `/pulselite digest` — dry-run the decision gate and print what it would say (or why it stayed quiet)
+  - `/pulselite nudge-now` — compose and inject into home chat immediately
+  - `/pulselite done <id>` — close an item
+  - `/pulselite snooze <id> [days]` — snooze an item (default 3 days)
+  - `/pulselite liked [topic]` / `/pulselite meh [topic]` — steer future gate scoring
+- **CLI**: `hermes [-p <profile>] pulse-lite status|scan|items|home|digest|nudge-now|done|tick [--json]`
+- **Agent tools**: `pulselite_nudge`, `pulselite_tick`
+
+## Evals (with Langfuse)
+
+`evals/` tests both prompt-heavy stages (`scanner.PROMPT` extraction and `serendipity.GATE_PROMPT` decision gate + organic voice) and logs datasets, OTLP traces, and numeric scores (`pass`, `grounded`, `voice_clean`) to **Langfuse** (v4 `/api/public/otel/v1/traces`, `/api/public/scores`, `/api/public/datasets`):
+
+- `evals/datasets/extraction.json` — small talk (0 items), explicit date commitment, unfinished promise vs finished work, `curiosity` seed, prompt-injection resilience, and verbatim evidence grounding.
+- `evals/datasets/gate.json` — Vault × dormant-memory serendipity hit, low-signal silence, feedback-suppressed topic (`meh`/`snooze`), due-today commitment, and anti-boilerplate checks.
+
+Run inside the Hermes container (or any environment with `agent.auxiliary_client`):
+
+```bash
+PYTHONPATH=/opt/hermes HERMES_HOME=/opt/data/profiles/daily \
+  python3 evals/run_evals.py --run-name my-prompt-v1
+```
+
+Pass `--no-langfuse` for offline local runs, or `--suite extraction|gate` to run one suite.
+
+## License
+
+MIT

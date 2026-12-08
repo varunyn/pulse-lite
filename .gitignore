@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+evals/last_run.json
+.backpass/
+.backpassrc.json
+

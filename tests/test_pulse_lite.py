@@ -1,0 +1,938 @@
+"""Deterministic (no-LLM) tests for pulse-lite's code-level behaviour.
+
+Covers the logic the LLM eval suite cannot see: topic cooldown/dedupe and the
+due-date exception in the gate candidate builder, tick() quiet/cap/jitter
+decisions, delivered vs fallback bookkeeping, status diagnostics, the
+`tick --emit` routing, and the last_nudged_at schema migration/backfill.
+
+Run from the repo root:
+    python3 -m unittest discover -s tests -v
+    # or
+    python3 tests/test_pulse_lite.py
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib
+import importlib.util
+import io
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from threading import Barrier, Event
+from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parent.parent
+PKG_NAME = "pulse_lite_under_test"
+
+
+def _load_package():
+    if PKG_NAME in sys.modules:
+        return sys.modules[PKG_NAME]
+    spec = importlib.util.spec_from_file_location(
+        PKG_NAME, ROOT / "__init__.py", submodule_search_locations=[str(ROOT)]
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[PKG_NAME] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+pkg = _load_package()
+scanner = importlib.import_module(f"{PKG_NAME}.scanner")
+serendipity = importlib.import_module(f"{PKG_NAME}.serendipity")
+
+CHICAGO = ZoneInfo("America/Chicago")
+NOW_DT = datetime(2026, 12, 7, 10, 0, tzinfo=CHICAGO)
+DAY = "2026-12-07"
+
+
+class FakeAux:
+    """Stub agent.auxiliary_client.call_llm capturing prompts, returning a canned decision."""
+
+    def __init__(self, decision):
+        self.decision = decision
+        self.calls = []
+
+    def install(self):
+        self.calls = []
+        mod = types.ModuleType("agent.auxiliary_client")
+        mod.call_llm = self._call
+        sys.modules.setdefault("agent", types.ModuleType("agent"))
+        sys.modules["agent.auxiliary_client"] = mod
+
+    def _call(self, task=None, messages=None, **_kw):
+        self.calls.append(messages)
+        return {"choices": [{"message": {"content": json.dumps(self.decision)}}]}
+
+    def candidates(self):
+        prompt = self.calls[-1][0]["content"]
+        ctx = json.loads(prompt.split("Context JSON:\n", 1)[1])
+        return ctx
+
+
+def make_item(item_id, topic, *, due=None, kind="commitment", text="t", snooze_until=0):
+    return {
+        "id": item_id, "kind": kind, "topic": topic, "text": text,
+        "evidence": "e", "due": due, "explicit": True,
+        "session_id": "s1", "created_at": 0, "status": "open",
+        "snooze_until": snooze_until,
+    }
+
+
+class PulseLiteTestCase(unittest.TestCase):
+    def setUp(self):
+        self._prev_home = os.environ.get("HERMES_HOME")
+        self._prev_gatherers = (
+            serendipity.gather_mnemosyne_memories,
+            serendipity.gather_past_session_topics,
+            serendipity.gather_vault_signals,
+        )
+        self.tmp = tempfile.mkdtemp(prefix="pulse-lite-test-")
+        os.environ["HERMES_HOME"] = self.tmp
+        # No vault/mnemosyne/session signals in unit tests: keep gate inputs hermetic.
+        serendipity.gather_mnemosyne_memories = lambda *a, **k: []
+        serendipity.gather_past_session_topics = lambda *a, **k: []
+        serendipity.gather_vault_signals = lambda *a, **k: []
+
+    def tearDown(self):
+        (serendipity.gather_mnemosyne_memories,
+         serendipity.gather_past_session_topics,
+         serendipity.gather_vault_signals) = self._prev_gatherers
+        if self._prev_home is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = self._prev_home
+
+    def insert_item(self, *, topic, status="open", last_nudged_at=None, kind="commitment",
+                    due=None, created_at=None):
+        conn = scanner.connect()
+        try:
+            cur = conn.execute(
+                "INSERT INTO items(kind, topic, text, evidence, due, explicit,"
+                " session_id, created_at, status, last_nudged_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (kind, topic, "text", "evidence", due, 1, "s1",
+                 created_at or scanner.time.time(), status, last_nudged_at),
+            )
+            conn.commit()
+            return cur.lastrowid
+        finally:
+            conn.close()
+
+    def gate(self, items, decision=None):
+        fake = FakeAux(decision or {
+            "send": True, "score": 8, "chosen_index": 0,
+            "reason": "ok", "message": "A natural check-in message.",
+        })
+        fake.install()
+        conn = scanner.connect()
+        try:
+            result = serendipity.choose_and_compose(
+                conn, Path(self.tmp), items, NOW_DT,
+                min_score=7, serendipity_enabled=False,
+            )
+        finally:
+            conn.close()
+        return result, fake
+
+
+class TestVaultScope(unittest.TestCase):
+    def test_configured_scope_keeps_only_allowed_vault_paths(self):
+        with tempfile.TemporaryDirectory(prefix="pulse-vault-") as tmp:
+            vault = Path(tmp)
+            allowed = vault / "Projects" / "Hawaii"
+            unrelated = vault / "Notes"
+            hidden = vault / ".obsidian"
+            allowed.mkdir(parents=True)
+            unrelated.mkdir()
+            hidden.mkdir()
+            (allowed / "Trip.md").write_text("Hawaii itinerary", encoding="utf-8")
+            (unrelated / "Article.md").write_text("Unrelated note", encoding="utf-8")
+            (hidden / "Workspace.md").write_text("Hidden obsidian file", encoding="utf-8")
+            (allowed / "Shared.md").symlink_to(unrelated / "Article.md")
+            old_root = serendipity._vault_root
+            serendipity._vault_root = lambda _home: vault
+            try:
+                scoped = serendipity.gather_vault_signals(
+                    Path(tmp) / "profile", include_paths=["Projects/Hawaii"]
+                )
+                disabled = serendipity.gather_vault_signals(
+                    Path(tmp) / "profile", include_paths=[]
+                )
+                unscoped = serendipity.gather_vault_signals(Path(tmp) / "profile")
+            finally:
+                serendipity._vault_root = old_root
+
+        self.assertEqual([signal["title"] for signal in scoped], ["Trip"])
+        self.assertEqual(disabled, [])
+        self.assertEqual({signal["title"] for signal in unscoped}, {"Trip", "Article"})
+
+    def test_explicit_vault_path_selects_custom_vault_without_fallback(self):
+        with tempfile.TemporaryDirectory(prefix="pulse-vault-") as tmp:
+            custom_vault = Path(tmp) / "my-notes"
+            fallback_vault = Path(tmp) / "fallback"
+            (custom_vault / "Journal").mkdir(parents=True)
+            fallback_vault.mkdir()
+            (custom_vault / "Journal" / "Today.md").write_text("Custom vault note", encoding="utf-8")
+            (fallback_vault / "Fallback.md").write_text("Fallback note", encoding="utf-8")
+            old_env = os.environ.get("HERMES_VAULT_DIR")
+            os.environ["HERMES_VAULT_DIR"] = str(fallback_vault)
+            try:
+                selected = serendipity.gather_vault_signals(
+                    Path(tmp) / "profile", vault_path=str(custom_vault)
+                )
+                missing = serendipity.gather_vault_signals(
+                    Path(tmp) / "profile", vault_path=str(Path(tmp) / "does-not-exist")
+                )
+                defaulted = serendipity.gather_vault_signals(Path(tmp) / "profile")
+            finally:
+                if old_env is None:
+                    os.environ.pop("HERMES_VAULT_DIR", None)
+                else:
+                    os.environ["HERMES_VAULT_DIR"] = old_env
+
+        self.assertEqual([signal["title"] for signal in selected], ["Today"])
+        self.assertEqual(missing, [])
+        self.assertEqual([signal["title"] for signal in defaulted], ["Fallback"])
+
+    def test_scope_rejects_absolute_and_parent_traversal_paths(self):
+        with tempfile.TemporaryDirectory(prefix="pulse-vault-") as tmp:
+            vault = Path(tmp) / "vault"
+            folder = vault / "Projects"
+            folder.mkdir(parents=True)
+            (folder / "Note.md").write_text("note", encoding="utf-8")
+            old_root = serendipity._vault_root
+            serendipity._vault_root = lambda _home: vault
+            try:
+                signals = serendipity.gather_vault_signals(
+                    Path(tmp) / "profile",
+                    include_paths=["../vault/Projects", str(folder)],
+                )
+            finally:
+                serendipity._vault_root = old_root
+        self.assertEqual(signals, [])
+
+
+class TestGateCandidateFiltering(PulseLiteTestCase):
+    def test_dedupes_same_topic_keeping_newest(self):
+        items = [make_item(22, "hawaii trip"), make_item(21, "hawaii trip")]
+        _, fake = self.gate(items)
+        cands = fake.candidates()["candidates"]
+        trips = [c for c in cands if c.get("topic") == "hawaii trip"]
+        self.assertEqual(len(trips), 1)
+        # Items arrive newest-first; the kept candidate must be id 22.
+        self.assertIn("22", json.dumps(trips[0]))
+
+    def test_cooldown_excludes_recently_nudged_theme(self):
+        self.insert_item(topic="hawaii food", status="delivered",
+                         last_nudged_at=NOW_DT.timestamp())
+        items = [make_item(31, "hawaii trip"), make_item(32, "home studio")]
+        _, fake = self.gate(items)
+        ctx = fake.candidates()
+        topics = [c.get("topic") for c in ctx["candidates"]]
+        self.assertNotIn("hawaii trip", topics)  # word-overlap with "hawaii food"
+        self.assertIn("home studio", topics)
+        self.assertIn("hawaii food", ctx["recently_nudged_topics"])
+
+    def test_due_today_overrides_cooldown(self):
+        self.insert_item(topic="hawaii food", status="delivered",
+                         last_nudged_at=NOW_DT.timestamp())
+        items = [make_item(41, "hawaii trip", due=DAY)]
+        result, fake = self.gate(items)
+        topics = [c.get("topic") for c in fake.candidates()["candidates"]]
+        self.assertIn("hawaii trip", topics)
+        self.assertEqual(result["status"], "ok")
+
+    def test_cooldown_expires_after_window(self):
+        self.insert_item(topic="hawaii food", status="delivered",
+                         last_nudged_at=NOW_DT.timestamp() - 8 * 86400)
+        items = [make_item(51, "hawaii trip")]
+        _, fake = self.gate(items)
+        topics = [c.get("topic") for c in fake.candidates()["candidates"]]
+        self.assertIn("hawaii trip", topics)
+
+    def test_all_filtered_means_no_llm_call(self):
+        self.insert_item(topic="hawaii food", status="delivered",
+                         last_nudged_at=NOW_DT.timestamp())
+        result, fake = self.gate([make_item(61, "hawaii trip")])
+        self.assertEqual(result["status"], "empty")
+        self.assertEqual(fake.calls, [])
+
+
+class TestJevGate(unittest.TestCase):
+    def setUp(self):
+        self.context = {
+            "local_time": "2026-12-07 10:00 (Monday)",
+            "feedback_history": "none yet",
+            "candidates": [{"item_id": 1, "text": "Renew TLS"},
+                           {"item_id": 2, "text": "Try home recording"}],
+            "recent_vault_signals": [{"title": "Home recording guide"}],
+        }
+        self.answers = {
+            "quality_0": {"p": {"1": 0.5, "5": 0.5}},
+            "quality_1": {"p": {"1": 0.2, "2": 0.5, "3": 0.3}},
+            "support_1": {"choice": "signal_0", "confidence": 0.9},
+        }
+        self.prompts = []
+
+    def decide(self, state, policy):
+        self.assertEqual(len(policy["questions"]), 4)
+        self.assertNotIn("item_id", state["candidates"][0])
+        return {"action": "rank", "answers": self.answers}
+
+    def write(self, prompt):
+        self.prompts.append(prompt)
+        return "Did you get a chance to try that home recording guide?"
+
+    def test_writer_only_sees_winner_and_selected_evidence(self):
+        decision = serendipity._compose_with_jev(self.context, 7, self.decide, self.write)
+        self.assertTrue(decision["send"])
+        self.assertEqual(decision["chosen_index"], 1)
+        self.assertEqual(len(self.prompts), 1)
+        self.assertIn("Home recording guide", self.prompts[0])
+        self.assertNotIn("Renew TLS", self.prompts[0])
+
+    def test_no_writer_when_rubric_probability_is_too_low(self):
+        decision = serendipity._compose_with_jev(self.context, 8, self.decide, self.write)
+        self.assertFalse(decision["send"])
+        self.assertEqual(self.prompts, [])
+
+    def test_no_writer_when_jev_is_unavailable(self):
+        with self.assertRaisesRegex(RuntimeError, "timeout"):
+            serendipity._compose_with_jev(
+                self.context, 7, lambda *_: {"action": "silent", "error": "timeout"}, self.write,
+            )
+        self.assertEqual(self.prompts, [])
+
+
+class TestGateFailures(PulseLiteTestCase):
+    def test_invalid_decisions_keep_scheduled_delivery_silent(self):
+        self.insert_item(topic="flight")
+        scanner.set_home("test")
+        allowed = {"send": True, "score": 8, "chosen_index": 0,
+                   "reason": "timely", "message": "Did you book the flight?"}
+        for invalid in ({"send": "false"}, {"score": "bad"}, {"score": 11},
+                        {"chosen_index": 1}, {"message": ["text"]}):
+            with self.subTest(invalid=invalid):
+                FakeAux({**allowed, **invalid}).install()
+                inject = Mock(return_value=True)
+                with patch.object(scanner, "_chicago_now", return_value=NOW_DT):
+                    result = scanner.tick(inject=inject, spontaneous_jitter=False)
+                self.assertEqual(result["status"], "empty")
+                self.assertNotIn("digest", result)
+                inject.assert_not_called()
+
+
+class TestScanTransactions(PulseLiteTestCase):
+    messages = [{"role": "user", "content": "I will book the flight."}] * 4
+
+    def setUp(self):
+        super().setUp()
+        scanner.mark_dirty("s1")
+        FakeAux({"items": [{"kind": "commitment", "text": "Book the flight",
+                            "evidence": "I will book the flight."}]}).install()
+
+    def test_overlapping_scans_commit_one_result(self):
+        both_exporting = Barrier(2, timeout=5)
+
+        def export(_session_id):
+            both_exporting.wait()
+            return self.messages, True
+
+        with patch.object(scanner, "export_messages", side_effect=export):
+            with ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(scanner.scan_session, ["s1", "s1"]))
+        self.assertCountEqual([r["status"] for r in results], ["ok", "superseded"])
+        self.assertEqual(len(scanner.recent_items()), 1)
+        self.assertEqual(scanner.dirty_list(), [])
+
+    def test_new_session_end_survives_an_in_flight_scan(self):
+        before = scanner.dirty_list()[0]["ended_at"]
+
+        def export(session_id):
+            scanner.mark_dirty(session_id)
+            return self.messages, True
+
+        with patch.object(scanner, "export_messages", side_effect=export):
+            result = scanner.scan_session("s1", expected_ended_at=before)
+        self.assertEqual(result["status"], "superseded")
+        self.assertGreater(scanner.dirty_list()[0]["ended_at"], before)
+        self.assertEqual(scanner.recent_items(), [])
+
+    def test_failed_queue_removal_rolls_back_extracted_items(self):
+        conn = scanner.connect()
+        try:
+            conn.execute(
+                "CREATE TRIGGER fail_dirty_delete BEFORE DELETE ON dirty"
+                " BEGIN SELECT RAISE(ABORT, 'test failure'); END"
+            )
+        finally:
+            conn.close()
+        with patch.object(scanner, "export_messages", return_value=(self.messages, True)):
+            result = scanner.scan_session("s1")
+        self.assertEqual(result["status"], "store_error")
+        self.assertEqual(len(scanner.dirty_list()), 1)
+        self.assertEqual(scanner.recent_items(), [])
+        self.assertEqual(scanner.status()["scans"], 0)
+
+
+class TestTickDecisions(PulseLiteTestCase):
+    def setUp(self):
+        super().setUp()
+        self._prev_now = scanner._chicago_now
+        self._prev_digest = scanner.build_digest
+        self.build_calls = []
+        scanner.set_home("agent:test:local:dm:test-session")
+
+    def tearDown(self):
+        scanner._chicago_now = self._prev_now
+        scanner.build_digest = self._prev_digest
+        super().tearDown()
+
+    def _stub_digest(self, payload):
+        def _fake(**_kw):
+            self.build_calls.append(payload)
+            return payload
+        scanner.build_digest = _fake
+
+    def _set_jitter(self, ts):
+        conn = scanner.connect()
+        try:
+            scanner._ensure_jitter_table(conn)
+            conn.execute(
+                "INSERT OR REPLACE INTO jitter_targets(day, target_ts) VALUES(?, ?)",
+                (DAY, ts),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _jitter_ts(self):
+        conn = scanner.connect()
+        try:
+            return conn.execute(
+                "SELECT target_ts FROM jitter_targets WHERE day=?", (DAY,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_first_tick_prunes_without_missing_schedule_tables(self):
+        scanner._chicago_now = lambda: NOW_DT
+        self._stub_digest({"status": "empty"})
+        with self.assertNoLogs(scanner.logger, level="ERROR"):
+            result = scanner.tick(spontaneous_jitter=False)
+        self.assertEqual(result["status"], "empty")
+        self.assertEqual(len(self.build_calls), 1)
+
+    def test_quiet_hours_short_circuit(self):
+        scanner._chicago_now = lambda: datetime(2026, 12, 7, 23, 0, tzinfo=CHICAGO)
+        self._stub_digest({"status": "ok", "text": "x", "item_ids": []})
+        result = scanner.tick(inject=lambda t: True)
+        self.assertEqual(result["status"], "quiet")
+        self.assertEqual(self.build_calls, [])
+
+    def test_daily_cap_short_circuits_before_gate(self):
+        scanner._chicago_now = lambda: NOW_DT
+        conn = scanner.connect()
+        try:
+            scanner._ensure_nudges_table(conn)
+            conn.execute("INSERT INTO nudges(day, count) VALUES(?, 5)", (DAY,))
+            conn.commit()
+        finally:
+            conn.close()
+        self._stub_digest({"status": "ok", "text": "x", "item_ids": []})
+        result = scanner.tick(inject=lambda t: True, max_nudges=5)
+        self.assertEqual(result["status"], "capped")
+        self.assertEqual(self.build_calls, [])
+
+    def test_jitter_window_waiting_skips_gate(self):
+        scanner._chicago_now = lambda: NOW_DT
+        # tick() compares the target against wall-clock time.time().
+        self._set_jitter(scanner.time.time() + 3600)
+        self._stub_digest({"status": "ok", "text": "x", "item_ids": []})
+        result = scanner.tick(inject=lambda t: True)
+        self.assertEqual(result["status"], "empty")
+        self.assertIn("waiting for spontaneous window", result["detail"])
+        self.assertEqual(self.build_calls, [])
+
+    def test_delivered_marks_item_and_counts(self):
+        scanner._chicago_now = lambda: NOW_DT
+        self._set_jitter(NOW_DT.timestamp() - 60)
+        item_id = self.insert_item(topic="home studio")
+        self._stub_digest({"status": "ok", "count": 1, "text": "hi",
+                           "item_ids": [item_id], "signal_key": ""})
+        result = scanner.tick(inject=lambda t: True)
+        self.assertEqual(result["status"], "delivered")
+        conn = scanner.connect()
+        try:
+            row = conn.execute(
+                "SELECT status, last_nudged_at FROM items WHERE id=?", (item_id,)
+            ).fetchone()
+            self.assertEqual(row[0], "delivered")
+            self.assertIsNotNone(row[1])
+            self.assertEqual(scanner._nudges_today(conn, DAY), 1)
+        finally:
+            conn.close()
+
+    def test_overlapping_ticks_reserve_the_last_home_slot_once(self):
+        scanner._chicago_now = lambda: NOW_DT
+        self._stub_digest({"status": "ok", "count": 1, "text": "hi"})
+        entered, release = Event(), Event()
+
+        def inject(_text):
+            entered.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("test did not release injector")
+            return True
+
+        unexpected_inject = Mock(return_value=True)
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(scanner.tick, inject=inject, max_nudges=1, spontaneous_jitter=False)
+            try:
+                self.assertTrue(entered.wait(timeout=5))
+                second = scanner.tick(inject=unexpected_inject, max_nudges=1, spontaneous_jitter=False)
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=5)["status"], "delivered")
+        self.assertEqual(second["status"], "capped")
+        unexpected_inject.assert_not_called()
+
+    def test_fallback_cap_holds_and_releases_the_rejected_home_slot(self):
+        scanner._chicago_now = lambda: NOW_DT
+        self._stub_digest({"status": "ok", "count": 1, "text": "hi"})
+        for expected in ("not_live", "capped", "delivered"):
+            with self.subTest(expected=expected):
+                result = scanner.tick(inject=lambda text: expected == "delivered",
+                                      max_nudges=1, spontaneous_jitter=False)
+                self.assertEqual(result["status"], expected)
+                if expected == "capped":
+                    self.assertNotIn("digest", result)
+
+    def test_unknown_injector_outcome_keeps_the_slot_and_suppresses_fallback(self):
+        scanner._chicago_now = lambda: NOW_DT
+        self._stub_digest({"status": "ok", "count": 1, "text": "hi"})
+        inject = Mock(side_effect=RuntimeError("outcome unknown"))
+        with self.assertLogs(scanner.logger, level="ERROR"):
+            result = scanner.tick(inject=inject, max_nudges=1, spontaneous_jitter=False)
+        self.assertEqual(result["status"], "error")
+        self.assertNotIn("digest", result)
+        result = scanner.tick(inject=inject, max_nudges=1, spontaneous_jitter=False)
+        self.assertEqual(result["status"], "capped")
+        inject.assert_called_once()
+
+    def test_fallback_marks_nudged_but_keeps_item_open(self):
+        scanner._chicago_now = lambda: NOW_DT
+        self._set_jitter(NOW_DT.timestamp() - 60)
+        item_id = self.insert_item(topic="home studio")
+        self._stub_digest({"status": "ok", "count": 1, "text": "hi",
+                           "item_ids": [item_id], "signal_key": ""})
+        result = scanner.tick(inject=lambda t: False)
+        self.assertEqual(result["status"], "not_live")
+        conn = scanner.connect()
+        try:
+            row = conn.execute(
+                "SELECT status, last_nudged_at FROM items WHERE id=?", (item_id,)
+            ).fetchone()
+            self.assertEqual(row[0], "open")
+            self.assertIsNotNone(row[1])
+            self.assertEqual(scanner._nudges_today(conn, DAY + ":fb"), 1)
+        finally:
+            conn.close()
+
+    def test_push_fallback_delivers_when_home_offline(self):
+        scanner._chicago_now = lambda: NOW_DT
+        item_id = self.insert_item(topic="home studio")
+        self._stub_digest({"status": "ok", "count": 1, "text": "hi",
+                           "item_ids": [item_id], "signal_key": ""})
+        push = Mock(return_value=True)
+        result = scanner.tick(inject=lambda t: False, push_send=push,
+                              allow_bot_chat_fallback=False, spontaneous_jitter=False)
+        self.assertEqual(result["status"], "pushed")
+        self.assertNotIn("digest", result)
+        push.assert_called_once_with("hi")
+        conn = scanner.connect()
+        try:
+            row = conn.execute(
+                "SELECT status, last_nudged_at FROM items WHERE id=?", (item_id,)
+            ).fetchone()
+            self.assertEqual(row[0], "open")  # fallback dispatch keeps the item open
+            self.assertIsNotNone(row[1])
+            self.assertEqual(scanner._nudges_today(conn, DAY), 0)  # home slot released
+            self.assertEqual(scanner._nudges_today(conn, DAY + ":fb"), 1)
+        finally:
+            conn.close()
+
+    def test_failed_push_releases_fallback_slot_and_defers(self):
+        scanner._chicago_now = lambda: NOW_DT
+        self._stub_digest({"status": "ok", "count": 1, "text": "hi"})
+        push = Mock(return_value=False)
+        result = scanner.tick(inject=lambda t: False, push_send=push,
+                              allow_bot_chat_fallback=False, spontaneous_jitter=False)
+        self.assertEqual(result["status"], "deferred")
+        conn = scanner.connect()
+        try:
+            self.assertEqual(scanner._nudges_today(conn, DAY + ":fb"), 0)
+        finally:
+            conn.close()
+        # The released slot is reusable: a later pass can still push today.
+        push.return_value = True
+        result = scanner.tick(inject=lambda t: False, push_send=push,
+                              allow_bot_chat_fallback=False, max_nudges=1,
+                              spontaneous_jitter=False)
+        self.assertEqual(result["status"], "pushed")
+
+    def test_failed_push_falls_through_to_bot_chat(self):
+        scanner._chicago_now = lambda: NOW_DT
+        self._stub_digest({"status": "ok", "count": 1, "text": "hi"})
+        result = scanner.tick(inject=lambda t: False, push_send=lambda t: False,
+                              allow_bot_chat_fallback=True, spontaneous_jitter=False)
+        self.assertEqual(result["status"], "not_live")
+        self.assertEqual(result["digest"], "hi")
+
+    def test_push_not_attempted_when_home_delivery_succeeds(self):
+        scanner._chicago_now = lambda: NOW_DT
+        self._stub_digest({"status": "ok", "count": 1, "text": "hi"})
+        push = Mock(return_value=True)
+        result = scanner.tick(inject=lambda t: True, push_send=push,
+                              spontaneous_jitter=False)
+        self.assertEqual(result["status"], "delivered")
+        push.assert_not_called()
+
+    def test_push_respects_fallback_cap_before_sending(self):
+        scanner._chicago_now = lambda: NOW_DT
+        self._stub_digest({"status": "ok", "count": 1, "text": "hi"})
+        push = Mock(return_value=True)
+        first = scanner.tick(inject=lambda t: False, push_send=push, max_nudges=1,
+                             allow_bot_chat_fallback=False, spontaneous_jitter=False)
+        self.assertEqual(first["status"], "pushed")
+        second = scanner.tick(inject=lambda t: False, push_send=push, max_nudges=1,
+                              allow_bot_chat_fallback=False, spontaneous_jitter=False)
+        self.assertEqual(second["status"], "capped")
+        push.assert_called_once_with("hi")
+
+    def test_home_only_keeps_rejected_nudge_eligible_and_returns_no_digest(self):
+        scanner._chicago_now = lambda: NOW_DT
+        item_id = self.insert_item(topic="home studio")
+        self._stub_digest({"status": "ok", "count": 1, "text": "hi",
+                           "item_ids": [item_id], "signal_key": "vault:test.md"})
+        for injector in (None, lambda text: False):
+            with self.subTest(injector=injector):
+                result = scanner.tick(
+                    inject=injector, allow_bot_chat_fallback=False, spontaneous_jitter=False
+                )
+                self.assertEqual(result["status"], "deferred")
+                self.assertNotIn("digest", result)
+        conn = scanner.connect()
+        try:
+            row = conn.execute(
+                "SELECT status, last_nudged_at FROM items WHERE id=?", (item_id,)
+            ).fetchone()
+            self.assertEqual(row, ("open", None))
+            self.assertEqual(conn.execute("SELECT count(*) FROM nudges").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT count(*) FROM signals_seen").fetchone()[0], 0)
+        finally:
+            conn.close()
+        injected = []
+        delivered = scanner.tick(
+            inject=lambda text: injected.append(text) or True,
+            allow_bot_chat_fallback=False, spontaneous_jitter=False,
+        )
+        self.assertEqual(delivered["status"], "delivered")
+        self.assertNotIn("digest", delivered)
+        self.assertEqual(injected, ["hi"])
+
+    def test_gated_silent_bumps_jitter(self):
+        scanner._chicago_now = lambda: NOW_DT
+        before = NOW_DT.timestamp() - 60
+        self._set_jitter(before)
+        self._stub_digest({"status": "gated_silent", "text": "",
+                           "detail": "held back", "score": 3})
+        result = scanner.tick(inject=None)
+        self.assertEqual(result["status"], "empty")
+        self.assertGreater(self._jitter_ts(), before)
+
+
+class TestStatusDiagnostics(PulseLiteTestCase):
+    def test_unconfigured_profile_reports_false(self):
+        st = scanner.status()
+        self.assertFalse(st["injection_allowed"])
+        self.assertFalse(st["push_configured"])
+
+    def test_configured_profile_reports_true(self):
+        home = Path(self.tmp)
+        (home / "config.yaml").write_text(
+            "plugins:\n  entries:\n    pulse-lite:\n      allow_gateway_injection: true\n",
+            encoding="utf-8",
+        )
+        (home / ".env").write_text(
+            "HERMES_MOBILE_PUSH_RELAY_URL=https://example.invalid\n"
+            "HERMES_MOBILE_PUSH_INSTALL_KEY=dummy\n",
+            encoding="utf-8",
+        )
+        st = scanner.status()
+        self.assertTrue(st["injection_allowed"])
+        self.assertTrue(st["push_configured"])
+
+    def _no_env_push(self):
+        return patch.dict(os.environ, {
+            "HERMES_MOBILE_PUSH_RELAY_URL": "", "HERMES_MOBILE_PUSH_INSTALL_KEY": ""})
+
+    def test_pairing_json_alone_counts_as_configured(self):
+        pairing = Path(self.tmp) / "plugin-data" / "hermes-mobile-push"
+        pairing.mkdir(parents=True)
+        (pairing / "pairing.json").write_text(json.dumps({
+            "relay_url": "https://relay.example", "install_key": "k" * 43}), encoding="utf-8")
+        with self._no_env_push():
+            self.assertTrue(scanner.push_configured())
+
+    def test_incomplete_pairing_is_not_configured(self):
+        pairing = Path(self.tmp) / "plugin-data" / "hermes-mobile-push"
+        pairing.mkdir(parents=True)
+        (pairing / "pairing.json").write_text(json.dumps({
+            "relay_url": "https://relay.example"}), encoding="utf-8")
+        with self._no_env_push():
+            self.assertFalse(scanner.push_configured())
+
+    def test_platforms_push_config_alone_counts_as_configured(self):
+        (Path(self.tmp) / "config.yaml").write_text(
+            "platforms:\n  push:\n    relay_url: https://relay.example\n"
+            "    install_key: abcdef\n",
+            encoding="utf-8",
+        )
+        with self._no_env_push():
+            self.assertTrue(scanner.push_configured())
+
+    def test_plain_http_relay_is_not_usable(self):
+        pairing = Path(self.tmp) / "plugin-data" / "hermes-mobile-push"
+        pairing.mkdir(parents=True)
+        (pairing / "pairing.json").write_text(json.dumps({
+            "relay_url": "http://relay.example", "install_key": "k" * 43}), encoding="utf-8")
+        with self._no_env_push():
+            self.assertFalse(scanner.push_configured())
+            self.assertTrue(scanner._relay_url_usable("http://127.0.0.1:9"))
+
+
+class TestEmitRouting(PulseLiteTestCase):
+    def setUp(self):
+        super().setUp()
+        self._prev_tick = scanner.tick
+
+    def tearDown(self):
+        scanner.tick = self._prev_tick
+        super().tearDown()
+
+    def _run_emit(self, tick_result):
+        scanner.tick = lambda **_kw: tick_result
+        args = types.SimpleNamespace(
+            pulselite_command="tick", emit=True, json=False, limit=3)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            pkg._handle_cli(args)
+        return buf.getvalue()
+
+    def test_not_live_prints_digest(self):
+        out = self._run_emit({"status": "not_live", "digest": "check-in text"})
+        self.assertEqual(out, "check-in text\n")
+
+    def test_no_injector_prints_digest(self):
+        out = self._run_emit({"status": "no_injector", "digest": "check-in text"})
+        self.assertEqual(out, "check-in text\n")
+
+    def test_delivered_prints_nothing(self):
+        out = self._run_emit({"status": "delivered", "digest": "already in chat"})
+        self.assertEqual(out, "")
+
+    def test_empty_prints_nothing(self):
+        out = self._run_emit({"status": "empty", "detail": "held back"})
+        self.assertEqual(out, "")
+
+
+class TestMigration(PulseLiteTestCase):
+    def test_last_nudged_at_added_and_backfilled(self):
+        home = Path(self.tmp)
+        db_dir = home / "pulse-lite"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        db_path = db_dir / "pulse-lite.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " kind TEXT NOT NULL, text TEXT NOT NULL, evidence TEXT NOT NULL,"
+            " due TEXT, explicit INTEGER NOT NULL DEFAULT 0,"
+            " session_id TEXT NOT NULL, created_at REAL NOT NULL,"
+            " status TEXT NOT NULL DEFAULT 'open')"
+        )
+        conn.execute(
+            "INSERT INTO items(kind, text, evidence, session_id, created_at, status)"
+            " VALUES('curiosity','t','e','s1', 1700000000, 'delivered')"
+        )
+        conn.commit()
+        conn.close()
+
+        scanner.connect().close()  # triggers ensure_tables migration
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            row = conn.execute(
+                "SELECT last_nudged_at FROM items WHERE status='delivered'"
+            ).fetchone()
+            self.assertEqual(row[0], 1700000000)
+        finally:
+            conn.close()
+
+
+class TestRouteVerification(PulseLiteTestCase):
+    def setUp(self):
+        super().setUp()
+        self._prev_ctx = pkg._CTX
+        self._prev_verify = pkg.ROUTE_VERIFY_SECONDS
+        pkg.ROUTE_VERIFY_SECONDS = 0.3
+        self.key = "agent:daily:local:dm:s1"
+        conn = sqlite3.connect(str(Path(self.tmp) / "state.db"))
+        try:
+            conn.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY, session_key TEXT)")
+            conn.execute("CREATE TABLE messages(session_id TEXT, role TEXT, content TEXT)")
+            conn.execute("INSERT INTO sessions VALUES('s1', ?)", (self.key,))
+            conn.commit()
+        finally:
+            conn.close()
+        scanner.set_home(self.key)
+
+    def tearDown(self):
+        pkg._CTX = self._prev_ctx
+        pkg.ROUTE_VERIFY_SECONDS = self._prev_verify
+        super().tearDown()
+
+    def _add_message(self, text):
+        conn = sqlite3.connect(str(Path(self.tmp) / "state.db"))
+        try:
+            conn.execute("INSERT INTO messages VALUES('s1', 'user', ?)", (text,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_transcript_contains_finds_injected_text(self):
+        self._add_message("hello nudge world")
+        self.assertTrue(pkg._transcript_contains(self.key, "hello nudge"))
+        self.assertFalse(pkg._transcript_contains(self.key, "absent text"))
+
+    def test_injector_rejects_accepted_but_unrouted_injection(self):
+        pkg._CTX = types.SimpleNamespace(inject_message=lambda *a, **k: True)
+        injector = pkg._make_injector()
+        self.assertIsNotNone(injector)
+        self.assertFalse(injector("never routed nudge"))
+
+    def test_injector_accepts_routed_injection(self):
+        self._add_message("routed nudge text")
+        pkg._CTX = types.SimpleNamespace(inject_message=lambda *a, **k: True)
+        self.assertTrue(pkg._make_injector()("routed nudge text"))
+
+
+class TestGatewayScheduler(PulseLiteTestCase):
+    def setUp(self):
+        super().setUp()
+        self._prev_ctx = pkg._CTX
+        self._prev_tick = scanner.tick
+
+    def tearDown(self):
+        pkg._stop_scheduler()
+        pkg._CTX = self._prev_ctx
+        scanner.tick = self._prev_tick
+        super().tearDown()
+
+    def _fake_ctx(self, *, has_injector=True, config=None):
+        cfg = dict(config or {})
+        mgr = types.SimpleNamespace(has_gateway_message_injector=has_injector)
+        return types.SimpleNamespace(
+            _manager=mgr,
+            get_config=lambda k, d=None: cfg.get(k, d),
+            inject_message=lambda *a, **kw: True,
+        )
+
+    def test_does_not_start_outside_gateway_process(self):
+        ctx = self._fake_ctx(has_injector=False)
+        pkg._CTX = ctx
+        self.assertFalse(pkg._start_scheduler(ctx, startup_delay=0))
+        self.assertIsNone(pkg._SCHEDULER_THREAD)
+
+    def test_does_not_start_when_scheduler_disabled(self):
+        ctx = self._fake_ctx(has_injector=True, config={"scheduler_enabled": False})
+        pkg._CTX = ctx
+        self.assertFalse(pkg._start_scheduler(ctx, startup_delay=0))
+        self.assertIsNone(pkg._SCHEDULER_THREAD)
+
+    def test_scheduled_tick_uses_home_only_and_stops_cleanly(self):
+        calls = []
+        done = threading.Event()
+
+        def fake_tick(**kw):
+            calls.append(kw)
+            done.set()
+            return {"status": "empty", "detail": "ok"}
+
+        scanner.tick = fake_tick
+        ctx = self._fake_ctx(has_injector=True)
+        pkg._CTX = ctx
+        self.assertTrue(pkg._start_scheduler(ctx, startup_delay=0))
+        self.assertTrue(done.wait(timeout=2.0))
+        pkg._stop_scheduler()
+        self.assertIsNone(pkg._SCHEDULER_THREAD)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(calls[0]["allow_bot_chat_fallback"])
+        self.assertIsNotNone(calls[0]["inject"])
+        self.assertIsNotNone(calls[0]["push_send"])
+
+    def test_scheduled_tick_push_sender_honours_allow_push_fallback(self):
+        calls = []
+
+        def fake_tick(**kw):
+            calls.append(kw)
+            return {"status": "empty", "detail": "ok"}
+
+        scanner.tick = fake_tick
+        for config, expected in (({}, True), ({"allow_push_fallback": False}, False)):
+            with self.subTest(config=config):
+                calls.clear()
+                pkg._CTX = self._fake_ctx(has_injector=True, config=config)
+                pkg._run_scheduled_tick()
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["push_send"] is not None, expected)
+
+
+    def test_scheduled_tick_runs_in_its_profiles_runtime_scope(self):
+        events = []
+
+        @contextlib.contextmanager
+        def bind_profile_scope(profile):
+            self.assertEqual(profile, scanner.home())
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+        def fake_tick(**_kwargs):
+            events.append("tick")
+            return {"status": "empty"}
+
+        pkg._CTX = self._fake_ctx()
+        scanner.tick = fake_tick
+        runtime = types.ModuleType("agent.runtime_scope")
+        runtime.bind_profile_scope = bind_profile_scope
+        with patch.dict(sys.modules, {"agent": types.ModuleType("agent"), "agent.runtime_scope": runtime}):
+            self.assertEqual(pkg._run_scheduled_tick(), {"status": "empty"})
+        self.assertEqual(events, ["enter", "tick", "exit"])
+
+
+if __name__ == "__main__":
+    unittest.main()

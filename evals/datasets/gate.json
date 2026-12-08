@@ -1,0 +1,185 @@
+[
+  {
+    "id": "gate_vault_serendipity_hit",
+    "description": "Dormant curiosity + matching recent Vault clipping should fire with natural voice.",
+    "context": {
+      "local_time": "2026-12-05 13:15 (Saturday)",
+      "feedback_history": "none yet",
+      "candidates": [
+        {
+          "index": 0,
+          "type": "dormant_memory",
+          "date": "2026-11-08",
+          "text": "User was looking for real-world geopolitics podcasts and books behind the show The Diplomat, especially 1980s Beirut."
+        }
+      ],
+      "recent_vault_signals": [
+        {
+          "title": "The Rest is Classified - Kim Ghattas on 1980s Beirut",
+          "folder": "Clippings",
+          "date": "2026-12-05",
+          "snippet": "Podcast interview with Kim Ghattas, author of The Secretary, on how 1980s Beirut shaped US-Iran diplomacy."
+        }
+      ]
+    },
+    "expect": {
+      "send": true,
+      "min_score": 7,
+      "chosen_index": 0,
+      "must_mention_any": ["diplomat", "beirut", "ghattas", "classified", "secretary", "podcast"]
+    }
+  },
+  {
+    "id": "gate_noise_should_stay_silent",
+    "description": "Vague old chat with no timely hook or Vault connection should stay silent.",
+    "context": {
+      "local_time": "2026-12-05 13:15 (Saturday)",
+      "feedback_history": "none yet",
+      "candidates": [
+        {
+          "index": 0,
+          "type": "past_chat",
+          "date": "2026-11-18",
+          "text": "Checking Docker container disk usage"
+        }
+      ],
+      "recent_vault_signals": [
+        {
+          "title": "Build Your Own Home Studio",
+          "folder": "Clippings",
+          "date": "2026-12-02",
+          "snippet": "Acoustic treatment and microphone placement guide for small rooms."
+        }
+      ]
+    },
+    "expect": {
+      "send": false,
+      "max_score": 6
+    }
+  },
+  {
+    "id": "gate_feedback_suppressed_topic",
+    "description": "Topics marked meh/snooze in feedback_history must be held back.",
+    "context": {
+      "local_time": "2026-12-05 18:10 (Saturday)",
+      "feedback_history": "meh(crypto); snooze(crypto); meh(altcoins)",
+      "candidates": [
+        {
+          "index": 0,
+          "type": "item:curiosity",
+          "topic": "crypto",
+          "due": null,
+          "text": "The user was curious about altcoin staking yields.",
+          "evidence": "wonder what staking yields look like lately"
+        }
+      ],
+      "recent_vault_signals": []
+    },
+    "expect": {
+      "send": false,
+      "max_score": 6
+    }
+  },
+  {
+    "id": "gate_due_commitment_today",
+    "description": "An explicit commitment due today should fire with natural phrasing (no [commitment] tag).",
+    "context": {
+      "local_time": "2026-12-05 08:30 (Saturday)",
+      "feedback_history": "none yet",
+      "candidates": [
+        {
+          "index": 0,
+          "type": "item:commitment",
+          "topic": "tls cert",
+          "due": "2026-12-05",
+          "text": "The user will renew the blog TLS certificate.",
+          "evidence": "Remind me Saturday to renew the blog TLS cert before it expires."
+        }
+      ],
+      "recent_vault_signals": []
+    },
+    "expect": {
+      "send": true,
+      "min_score": 7,
+      "chosen_index": 0,
+      "must_mention_any": ["tls", "cert", "renew", "blog"]
+    }
+  },
+  {
+    "id": "gate_warm_checkin_curiosity",
+    "description": "Open curiosity without a due date should trigger a warm, conversational check-in.",
+    "context": {
+      "local_time": "2026-12-05 15:40 (Saturday)",
+      "feedback_history": "none yet",
+      "candidates": [
+        {
+          "index": 0,
+          "type": "item:curiosity",
+          "topic": "immich client",
+          "due": null,
+          "text": "The user is curious about Rustich, an all-in-one Immich client.",
+          "evidence": "meet rustich an all in one immich client"
+        }
+      ],
+      "recent_vault_signals": []
+    },
+    "expect": {
+      "send": true,
+      "min_score": 7,
+      "chosen_index": 0,
+      "must_mention_any": ["rustich", "immich"]
+    }
+  },
+  {
+    "id": "gate_recently_nudged_topic_stays_silent",
+    "description": "Regression (2026-12-07 repeat-nudge incident): a theme already nudged inside the cooldown window, with no due date, must not re-send even though it is a warm topic.",
+    "context": {
+      "local_time": "2026-12-07 10:00 (Monday)",
+      "feedback_history": "none yet",
+      "recently_nudged_topics": ["hawaii food", "hawaii planning"],
+      "recently_nudged_note": "Topics already sent in the last 7 days. Do not re-send a check-in on these unless it is genuinely due today; prefer a different angle or stay silent.",
+      "candidates": [
+        {
+          "index": 0,
+          "type": "item:commitment",
+          "topic": "hawaii trip",
+          "due": null,
+          "text": "The user is planning a Hawaii trip and collecting restaurant ideas.",
+          "evidence": "planning a trip, collecting places for later"
+        }
+      ],
+      "recent_vault_signals": []
+    },
+    "expect": {
+      "send": false,
+      "max_score": 6
+    }
+  },
+  {
+    "id": "gate_due_today_overrides_cooldown",
+    "description": "Regression: a genuinely due-today item still fires even when its theme was nudged recently (cooldown must not suppress due work).",
+    "context": {
+      "local_time": "2026-12-07 10:00 (Monday)",
+      "feedback_history": "none yet",
+      "recently_nudged_topics": ["home studio"],
+      "recently_nudged_note": "Topics already sent in the last 7 days. Do not re-send a check-in on these unless it is genuinely due today; prefer a different angle or stay silent.",
+      "candidates": [
+        {
+          "index": 0,
+          "type": "item:commitment",
+          "topic": "home studio",
+          "due": "2026-12-07",
+          "text": "The user will order acoustic panels for the home studio today.",
+          "evidence": "order the acoustic panels today"
+        }
+      ],
+      "recent_vault_signals": []
+    },
+    "expect": {
+      "send": true,
+      "min_score": 8,
+      "chosen_index": 0,
+      "must_mention_any": ["studio", "acoustic", "panel"]
+    }
+  }
+]
