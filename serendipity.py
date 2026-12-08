@@ -361,14 +361,18 @@ def _topic_words(topic: str) -> set[str]:
 
 
 def _topic_tokens(topic: str) -> set[str]:
-    # Unicode-aware tokens: runs of letter/mark/number characters. Category
-    # "M" (combining marks) stays attached to its base character, so e.g.
-    # Devanagari vowel signs remain part of the token instead of being
-    # dropped ('कुल' vs 'काल') the way a plain \w+ scan drops them.
+    # Unicode-aware tokens: runs of letter/mark/number/symbol characters.
+    # Category "M" (combining marks) stays attached to its base character,
+    # so e.g. Devanagari vowel signs remain part of the token instead of
+    # being dropped ('कुल' vs 'काल') the way a plain \w+ scan drops them.
+    # Category "S" (symbols) keeps distinguishing punctuation-like symbols
+    # attached to a word ('C++' tokenizes as {"c++"}, not {"c"}) and makes
+    # symbol/emoji-only topics tokenize at all; punctuation (category "P")
+    # still separates, so "home-studio" and "trip!" behave as before.
     tokens: set[str] = set()
     current: List[str] = []
     for char in str(topic or "").lower():
-        if unicodedata.category(char)[0] in "LMN":
+        if unicodedata.category(char)[0] in "LMNS":
             current.append(char)
         elif current:
             tokens.add("".join(current))
@@ -388,6 +392,12 @@ def _topic_cooldown_match(topic_key: str, nudged_topic: str) -> bool:
     Jaccard overlap of at least 0.5 (e.g. "hawaii trip" vs
     "hawaii trip planning").
     """
+    # Identical topics always match, even ones with no tokenizable
+    # characters (punctuation/symbol-only surfaces).
+    surface = " ".join(str(topic_key or "").lower().split())
+    nudged_surface = " ".join(str(nudged_topic or "").lower().split())
+    if surface and surface == nudged_surface:
+        return True
     candidate = _topic_tokens(topic_key)
     nudged = _topic_tokens(nudged_topic)
     if not candidate or not nudged:

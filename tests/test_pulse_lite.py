@@ -291,6 +291,22 @@ class TestGateCandidateFiltering(PulseLiteTestCase):
         # the token, so this is a different topic, not a cool-down match.
         self.assertIn("काल", topics)
 
+    def test_symbol_topics_distinguish_attached_symbols(self):
+        self.insert_item(topic="C++", status="delivered",
+                         last_nudged_at=scanner.time.time())
+        fire = "\U0001F525"  # 🔥
+        drop = "\U0001F4A7"  # 💧
+        self.insert_item(topic=fire, status="delivered",
+                         last_nudged_at=scanner.time.time())
+        items = [make_item(95, "C++"), make_item(96, "C#"),
+                 make_item(97, fire), make_item(98, drop)]
+        _, fake = self.gate(items)
+        topics = [c.get("topic") for c in fake.candidates()["candidates"]]
+        self.assertNotIn("C++", topics)  # exact match cools down
+        self.assertIn("C#", topics)  # '+' vs '#': different topics, not {"c"}
+        self.assertNotIn(fire, topics)  # identical emoji-only topic cools down
+        self.assertIn(drop, topics)
+
     def test_due_today_overrides_cooldown(self):
         self.insert_item(topic="hawaii trip", status="delivered",
                          last_nudged_at=scanner.time.time())
@@ -371,6 +387,34 @@ class TestDistinctItemPool(PulseLiteTestCase):
         distinct = scanner.recent_distinct_items(limit=8)
         self.assertEqual([i["id"] for i in distinct[1:]], [oahu_id])
         self.assertEqual(len(distinct), 2)
+
+    def test_writes_between_pages_do_not_shift_the_pool(self):
+        oahu_id = self.insert_item(topic="oahu food")
+        for _ in range(10):
+            self.insert_item(topic="hawaii trip")
+        empty_id = self.insert_item(topic="")
+        for _ in range(63):
+            self.insert_item(topic="hawaii trip")
+        # The empty-topic row is the oldest row of the first 64-row page.
+        # Inserting a newer row after page 1 shifts an OFFSET window by one
+        # and would repeat that boundary row; keyset paging must not.
+        real_recent_items = scanner.recent_items
+        calls = {"count": 0}
+
+        def inserting_recent_items(*args, **kwargs):
+            result = real_recent_items(*args, **kwargs)
+            calls["count"] += 1
+            if calls["count"] == 1:
+                self.insert_item(topic="hawaii trip")
+            return result
+
+        with patch.object(scanner, "recent_items",
+                          side_effect=inserting_recent_items):
+            distinct = scanner.recent_distinct_items(limit=8)
+        ids = [i["id"] for i in distinct]
+        self.assertEqual(len(ids), len(set(ids)))  # no boundary row repeated
+        self.assertEqual(ids.count(empty_id), 1)
+        self.assertIn(oahu_id, ids)  # older distinct topic not skipped
 
     def test_plain_digest_keeps_individual_rows(self):
         ids = [self.insert_item(topic="road trip") for _ in range(2)]

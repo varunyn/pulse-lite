@@ -609,14 +609,24 @@ def build_digest(
             "text": "\n".join(lines), "item_ids": [i["id"] for i in items[:limit]]}
 
 
-def recent_items(limit: int = 20, status: str = "open", offset: int = 0) -> List[Dict[str, Any]]:
-    """Newest items; status one of open/delivered/done/cancelled/all (default open)."""
-    where = ""
-    params: Any = ()
+def recent_items(limit: int = 20, status: str = "open", offset: int = 0,
+                 before_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Newest items; status one of open/delivered/done/cancelled/all (default open).
+
+    `before_id` pages by keyset (id < before_id) instead of OFFSET, so rows
+    inserted/closed between page reads cannot shift the window."""
+    conditions: List[str] = []
+    param_list: List[Any] = []
     if status != "all":
         if status not in ("open", "delivered", "done", "cancelled"):
             status = "open"
-        where, params = (" WHERE status=?", (status,))
+        conditions.append("status=?")
+        param_list.append(status)
+    if before_id is not None:
+        conditions.append("id < ?")
+        param_list.append(before_id)
+    where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+    params: Any = tuple(param_list)
     try:
         conn = connect()
         try:
@@ -651,19 +661,23 @@ def recent_distinct_items(limit: int = 8, status: str = "open") -> List[Dict[str
     whitespace (NBSP etc.) would otherwise split/copy topics differently
     from the gate. Pages newest-first until `limit` distinct topics are
     found, so duplicates cannot starve older distinct topics out of the
-    pool. Items whose topic is empty after stripping are never
-    deduplicated against each other (mirroring the gate)."""
+    pool. Paging is by keyset (id < last seen id), not OFFSET: rows
+    inserted or closed between page reads cannot shift the window, skip
+    an older distinct topic, or repeat a boundary row. Items whose topic
+    is empty after stripping are never deduplicated against each other
+    (mirroring the gate)."""
     if limit <= 0:
         return []
     now = time.time()
     result: List[Dict[str, Any]] = []
     seen_topics: set[str] = set()
     batch_size = 64
-    offset = 0
+    cursor: Optional[int] = None
     while len(result) < limit:
-        batch = recent_items(limit=batch_size, status=status, offset=offset)
+        batch = recent_items(limit=batch_size, status=status, before_id=cursor)
         if not batch:
             break
+        cursor = batch[-1]["id"]
         for item in batch:
             if float(item.get("snooze_until") or 0) > now:
                 continue
@@ -677,7 +691,6 @@ def recent_distinct_items(limit: int = 8, status: str = "open") -> List[Dict[str
                 break
         if len(batch) < batch_size:
             break
-        offset += len(batch)
     return result
 
 
