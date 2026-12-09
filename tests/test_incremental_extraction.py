@@ -31,23 +31,39 @@ def _load_package():
 
 
 _load_package()
-scanner = importlib.import_module(f"{PKG_NAME}.scanner")
+extraction = importlib.import_module(f"{PKG_NAME}.core.extraction")
+items = importlib.import_module(f"{PKG_NAME}.core.items")
+paths = importlib.import_module(f"{PKG_NAME}.core.paths")
+store = importlib.import_module(f"{PKG_NAME}.core.store")
+transcripts = importlib.import_module(f"{PKG_NAME}.core.transcripts")
+
+
+def mark_delivered(item_ids):
+    with store.transaction() as conn:
+        items.mark_nudged(conn, item_ids, home=True)
 
 
 class IncrementalExtractionTestCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="pulse_lite_inc_")
         self._prev_home = os.environ.get("HERMES_HOME")
-        self._prev_home_fn = scanner.home
-        self._prev_export = scanner.export_messages
+        self._prev_home_fn = paths.home
+        self._prev_export = transcripts.export_messages
         self._prev_aux = sys.modules.get("agent.auxiliary_client")
         self._prev_agent = sys.modules.get("agent")
         os.environ["HERMES_HOME"] = self.tmp
-        scanner.home = lambda: Path(self.tmp)
+        paths.home = lambda: Path(self.tmp)
+
+    def _queued(self):
+        conn = store.connect()
+        try:
+            return conn.execute("SELECT session_id, attempts FROM dirty ORDER BY session_id").fetchall()
+        finally:
+            conn.close()
 
     def tearDown(self):
-        scanner.home = self._prev_home_fn
-        scanner.export_messages = self._prev_export
+        paths.home = self._prev_home_fn
+        transcripts.export_messages = self._prev_export
         if self._prev_home is None:
             os.environ.pop("HERMES_HOME", None)
         else:
@@ -81,7 +97,7 @@ class IncrementalExtractionTestCase(unittest.TestCase):
         return calls
 
     def _items(self):
-        conn = scanner.connect()
+        conn = store.connect()
         try:
             rows = conn.execute(
                 "SELECT id, session_id, kind, topic, text, evidence, due, status"
@@ -104,7 +120,7 @@ class IncrementalExtractionTestCase(unittest.TestCase):
             {"role": "user", "content": "Also remind me to call the dentist."},
             {"role": "assistant", "content": "Noted."},
         ]
-        scanner.export_messages = lambda _sid: (list(turn1), True)
+        transcripts.export_messages = lambda _sid: (list(turn1), True)
         calls1 = self._install_llm(lambda _p, _n: {
             "items": [
                 {"kind": "commitment", "topic": "passport",
@@ -121,7 +137,7 @@ class IncrementalExtractionTestCase(unittest.TestCase):
                  "due": None, "explicit": True},
             ]
         })
-        res1 = scanner.scan_session("s1")
+        res1 = extraction.scan_session("s1")
         self.assertEqual(res1["status"], "ok")
         self.assertEqual(len(calls1), 1)
         # First scan with no tracked items incurs no reconciliation addendum.
@@ -129,13 +145,13 @@ class IncrementalExtractionTestCase(unittest.TestCase):
 
         rows = self._items()
         passport_id, portal_id, dentist_id = rows[0]["id"], rows[1]["id"], rows[2]["id"]
-        scanner.mark_delivered([passport_id])
+        mark_delivered([passport_id])
 
         turn2 = turn1 + [
             {"role": "user", "content": "FOLLOWUP_TOKEN I renewed my passport! Cancel the portal check too, I already saw it. Remind me to buy stamps."},
             {"role": "assistant", "content": "Great, noted for stamps."},
         ]
-        scanner.export_messages = lambda _sid: (list(turn2), True)
+        transcripts.export_messages = lambda _sid: (list(turn2), True)
         calls2 = self._install_llm(lambda _p, _n: {
             "items": [
                 {"kind": "commitment", "topic": "stamps",
@@ -148,8 +164,8 @@ class IncrementalExtractionTestCase(unittest.TestCase):
                 {"id": portal_id, "status": "cancelled", "evidence": "Cancel the portal check too"},
             ],
         })
-        scanner.mark_dirty("s1")
-        res2 = scanner.scan_session("s1")
+        items.mark_dirty("s1")
+        res2 = extraction.scan_session("s1")
         self.assertEqual(res2["status"], "ok")
         self.assertEqual(res2["messages"], 2)
         self.assertEqual(len(calls2), 1)
@@ -168,14 +184,14 @@ class IncrementalExtractionTestCase(unittest.TestCase):
         self.assertEqual(by_id[portal_id]["status"], "cancelled")
         self.assertEqual(by_id[dentist_id]["status"], "open")
         self.assertEqual(len(by_id), 4)
-        self.assertEqual(scanner.dirty_list(), [])
+        self.assertEqual(items.dirty_list(), [])
 
     def test_single_user_followup_reconciles_when_tracked_items_exist(self):
         turn1 = [
             {"role": "user", "content": "I will pay the water bill tonight."},
             {"role": "assistant", "content": "Got it."},
         ]
-        scanner.export_messages = lambda _sid: (list(turn1), True)
+        transcripts.export_messages = lambda _sid: (list(turn1), True)
         self._install_llm(lambda _p, _n: {
             "items": [
                 {"kind": "commitment", "topic": "water bill",
@@ -184,22 +200,46 @@ class IncrementalExtractionTestCase(unittest.TestCase):
                  "due": "2026-12-07", "explicit": True},
             ]
         })
-        scanner.scan_session("s1")
+        extraction.scan_session("s1")
         item_id = self._items()[0]["id"]
 
         turn2 = turn1 + [{"role": "user", "content": "Paid the water bill just now."}]
-        scanner.export_messages = lambda _sid: (list(turn2), True)
+        transcripts.export_messages = lambda _sid: (list(turn2), True)
         self._install_llm(lambda _p, _n: {
             "items": [],
             "resolved": [{"id": item_id, "status": "done", "evidence": "Paid the water bill just now."}],
         })
-        res2 = scanner.scan_session("s1")
+        res2 = extraction.scan_session("s1")
         self.assertEqual(res2["status"], "ok")
         self.assertEqual(res2["messages"], 1)
         self.assertEqual(self._items()[0]["status"], "done")
 
+    def test_item_resolved_and_re_extracted_in_one_reply_stays_closed(self):
+        bill = {"kind": "commitment", "topic": "water bill",
+                "text": "The user will pay the water bill tonight.",
+                "evidence": "I will pay the water bill tonight.",
+                "due": "2026-12-07", "explicit": True}
+        turn1 = [
+            {"role": "user", "content": "I will pay the water bill tonight."},
+            {"role": "assistant", "content": "Got it."},
+        ]
+        transcripts.export_messages = lambda _sid: (list(turn1), True)
+        self._install_llm(lambda _p, _n: {"items": [bill]})
+        extraction.scan_session("s1")
+        item_id = self._items()[0]["id"]
+
+        turn2 = turn1 + [{"role": "user", "content": "Paid the water bill just now."}]
+        transcripts.export_messages = lambda _sid: (list(turn2), True)
+        self._install_llm(lambda _p, _n: {
+            "items": [bill],
+            "resolved": [{"id": item_id, "status": "done", "evidence": "Paid the water bill just now."}],
+        })
+        result = extraction.scan_session("s1")
+        self.assertEqual(result["duplicates_skipped"], 1)
+        self.assertEqual([i["status"] for i in self._items()], ["done"])
+
     def test_rejects_cross_session_unknown_invalid_and_already_closed_ids(self):
-        conn = scanner.connect()
+        conn = store.connect()
         try:
             with conn:
                 conn.execute(
@@ -226,7 +266,7 @@ class IncrementalExtractionTestCase(unittest.TestCase):
             {"role": "user", "content": "Thanks, all good."},
             {"role": "assistant", "content": "Glad to hear it."},
         ]
-        scanner.export_messages = lambda _sid: (list(msgs), True)
+        transcripts.export_messages = lambda _sid: (list(msgs), True)
         calls = self._install_llm(lambda _p, _n: {
             "items": [],
             "resolved": [
@@ -239,7 +279,7 @@ class IncrementalExtractionTestCase(unittest.TestCase):
                 {"id": s1_open_id, "status": "done", "evidence": "I finished s1 open task."},
             ],
         })
-        res = scanner.scan_session("s1")
+        res = extraction.scan_session("s1")
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["resolved"], [])
         # Closed and other-session items must not appear in prompt candidate scope.
@@ -252,7 +292,7 @@ class IncrementalExtractionTestCase(unittest.TestCase):
         self.assertEqual(by_topic["s2 open"], "open")
 
     def test_concurrent_manual_close_during_llm_call_is_not_overwritten(self):
-        conn = scanner.connect()
+        conn = store.connect()
         try:
             with conn:
                 conn.execute(
@@ -263,25 +303,25 @@ class IncrementalExtractionTestCase(unittest.TestCase):
             conn.close()
         item_id = self._items()[0]["id"]
 
-        scanner.export_messages = lambda _sid: ([
+        transcripts.export_messages = lambda _sid: ([
             {"role": "user", "content": "Cancel that passport reminder."},
             {"role": "assistant", "content": "Cancelled."},
         ], True)
 
         def responder(_prompt, _n):
-            scanner.close_item(item_id, "done")
+            items.close_item(item_id, "done")
             return {"items": [], "resolved": [
                 {"id": item_id, "status": "cancelled", "evidence": "Cancel that passport reminder."},
             ]}
 
         self._install_llm(responder)
-        res = scanner.scan_session("s1")
+        res = extraction.scan_session("s1")
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["resolved"], [])
         self.assertEqual(self._items()[0]["status"], "done")
 
     def test_dirty_retry_superseded_and_atomic_rollback_on_reconciliation(self):
-        conn = scanner.connect()
+        conn = store.connect()
         try:
             with conn:
                 conn.execute(
@@ -291,36 +331,39 @@ class IncrementalExtractionTestCase(unittest.TestCase):
         finally:
             conn.close()
         item_id = self._items()[0]["id"]
-        scanner.mark_dirty("s1")
+        items.mark_dirty("s1")
 
-        scanner.export_messages = lambda _sid: ([
+        transcripts.export_messages = lambda _sid: ([
             {"role": "user", "content": "I renewed my passport."},
             {"role": "assistant", "content": "Great."},
         ], True)
 
         # 1. parse_error keeps dirty and leaves tracked item open.
         self._install_llm(lambda _p, _n: "not json")
-        r_parse = scanner.scan_session("s1")
+        r_parse = extraction.scan_session("s1")
         self.assertEqual(r_parse["status"], "parse_error")
-        self.assertEqual(len(scanner.dirty_list()), 1)
+        self.assertEqual(items.dirty_list(), [])  # kept, but backing off
+        self.assertEqual(self._queued(), [("s1", 1)])
         self.assertEqual(self._items()[0]["status"], "open")
+        items.mark_dirty("s1")  # the session ending again makes it due at once
+        self.assertEqual(self._queued(), [("s1", 0)])
 
         # 2. New session end during in-flight LLM call supersedes and keeps item open.
         def supersede_responder(_p, _n):
-            scanner.mark_dirty("s1")
+            items.mark_dirty("s1")
             return {"items": [], "resolved": [
                 {"id": item_id, "status": "done", "evidence": "I renewed my passport."},
             ]}
 
         self._install_llm(supersede_responder)
-        before = scanner.dirty_list()[0]["ended_at"]
-        r_sup = scanner.scan_session("s1", expected_ended_at=before)
+        before = items.dirty_list()[0]["ended_at"]
+        r_sup = extraction.scan_session("s1", expected_ended_at=before)
         self.assertEqual(r_sup["status"], "superseded")
-        self.assertGreater(scanner.dirty_list()[0]["ended_at"], before)
+        self.assertGreater(items.dirty_list()[0]["ended_at"], before)
         self.assertEqual(self._items()[0]["status"], "open")
 
         # 3. Trigger failure on dirty delete rolls back both resolved update and insert.
-        conn = scanner.connect()
+        conn = store.connect()
         try:
             conn.execute(
                 "CREATE TRIGGER fail_dirty_del BEFORE DELETE ON dirty"
@@ -336,14 +379,14 @@ class IncrementalExtractionTestCase(unittest.TestCase):
             ],
             "resolved": [{"id": item_id, "status": "done", "evidence": "I renewed my passport."}],
         })
-        r_err = scanner.scan_session("s1")
+        r_err = extraction.scan_session("s1")
         self.assertEqual(r_err["status"], "store_error")
         self.assertEqual(len(self._items()), 1)
         self.assertEqual(self._items()[0]["status"], "open")
 
     def test_generic_quote_cross_session_and_same_session_distinct_tasks_kept(self):
         # Cross-session identical generic quote "Remind me tomorrow" on same due date.
-        scanner.export_messages = lambda sid: (
+        transcripts.export_messages = lambda sid: (
             [{"role": "user", "content": f"Task for {sid}"},
              {"role": "assistant", "content": "Noted."}],
             True,
@@ -355,7 +398,7 @@ class IncrementalExtractionTestCase(unittest.TestCase):
                  "evidence": "Remind me tomorrow", "due": "2026-12-08", "explicit": True}
             ]
         })
-        r1 = scanner.scan_session("s-a")
+        r1 = extraction.scan_session("s-a")
         self.assertEqual(r1["duplicates_skipped"], 0)
 
         self._install_llm(lambda _p, n: {
@@ -365,7 +408,7 @@ class IncrementalExtractionTestCase(unittest.TestCase):
                  "evidence": "Remind me tomorrow", "due": "2026-12-08", "explicit": True}
             ]
         })
-        r2 = scanner.scan_session("s-b")
+        r2 = extraction.scan_session("s-b")
         self.assertEqual(r2["duplicates_skipped"], 0)
 
         # Independent tasks can share a quote, topic, and most of their words.
@@ -379,11 +422,11 @@ class IncrementalExtractionTestCase(unittest.TestCase):
                  "evidence": "Remind me tomorrow", "due": "2026-12-08", "explicit": True},
             ]
         })
-        r3 = scanner.scan_session("s-c")
+        r3 = extraction.scan_session("s-c")
         self.assertEqual(r3["duplicates_skipped"], 0)
 
         # Incremental scan in the SAME session s-c with another generic-quote task.
-        scanner.export_messages = lambda _sid: (
+        transcripts.export_messages = lambda _sid: (
             [
                 {"role": "user", "content": "Task 1"}, {"role": "assistant", "content": "Ok"},
                 {"role": "user", "content": "Task 2"}, {"role": "assistant", "content": "Ok"},
@@ -397,13 +440,13 @@ class IncrementalExtractionTestCase(unittest.TestCase):
                  "evidence": "Remind me tomorrow", "due": "2026-12-08", "explicit": True},
             ]
         })
-        r4 = scanner.scan_session("s-c")
+        r4 = extraction.scan_session("s-c")
         self.assertEqual(r4["duplicates_skipped"], 0)
         self.assertEqual(len(self._items()), 5)
 
     def test_true_duplicates_and_legacy_rows_still_deduped_while_multitask_quote_kept(self):
         # Pre-existing legacy row with empty topic and null due.
-        conn = scanner.connect()
+        conn = store.connect()
         try:
             with conn:
                 conn.execute(
@@ -413,7 +456,7 @@ class IncrementalExtractionTestCase(unittest.TestCase):
         finally:
             conn.close()
 
-        scanner.export_messages = lambda _sid: ([
+        transcripts.export_messages = lambda _sid: ([
             {"role": "user", "content": "Remind me tomorrow"},
             {"role": "assistant", "content": "Ok."},
         ], True)
@@ -425,7 +468,7 @@ class IncrementalExtractionTestCase(unittest.TestCase):
                  "evidence": "Remind me tomorrow", "due": None, "explicit": True},
             ]
         })
-        r_dup = scanner.scan_session("s-legacy")
+        r_dup = extraction.scan_session("s-legacy")
         self.assertEqual(r_dup["duplicates_skipped"], 1)
 
         # Same task on a DIFFERENT due date -> NOT a duplicate.
@@ -436,12 +479,12 @@ class IncrementalExtractionTestCase(unittest.TestCase):
                  "evidence": "Remind me tomorrow", "due": "2026-12-15", "explicit": True},
             ]
         })
-        r_new_due = scanner.scan_session("s-other")
+        r_new_due = extraction.scan_session("s-other")
         self.assertEqual(r_new_due["duplicates_skipped"], 0)
 
         # Two independent tasks extracted from one multi-task quote -> both kept.
         ev_multi = "I'll update the router firmware tomorrow and also update the NAS backup script."
-        scanner.export_messages = lambda _sid: ([
+        transcripts.export_messages = lambda _sid: ([
             {"role": "user", "content": ev_multi},
             {"role": "assistant", "content": "Noted both."},
         ], True)
@@ -455,13 +498,13 @@ class IncrementalExtractionTestCase(unittest.TestCase):
                  "evidence": ev_multi, "due": "2026-12-08", "explicit": True},
             ]
         })
-        r_multi = scanner.scan_session("s-multi")
+        r_multi = extraction.scan_session("s-multi")
         self.assertEqual(r_multi["duplicates_skipped"], 0)
         self.assertEqual(len(self._items()), 4)
 
     def test_eval_contract_parse_items_and_prompt_preserved(self):
-        self.assertNotIn("resolved", scanner.PROMPT)
-        items, parsed = scanner._parse_items(json.dumps({
+        self.assertNotIn("resolved", extraction.PROMPT)
+        items, parsed = extraction.parse_items(json.dumps({
             "items": [{"kind": "commitment", "topic": "tax", "text": "File taxes",
                        "evidence": "I will file taxes", "due": None, "explicit": True}],
             "resolved": [{"id": 1, "status": "done"}],

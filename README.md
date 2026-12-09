@@ -7,28 +7,32 @@ Most proactive agent plugins act like a todo-list cron job (`1. [promise] ...`).
 ## How it works
 
 1. **Passive capture (`on_session_end`)** — Marks ended non-cron sessions dirty in a local SQLite database (`<HERMES_HOME>/pulse-lite/pulse-lite.db`).
-2. **Cheap extraction (`scanner.py`)** — Exports dirty transcripts via `hermes sessions export` and runs one `call_llm(task="compression")` call to extract:
+2. **Cheap extraction (`core/extraction.py`)** — Exports dirty transcripts via `hermes sessions export` and runs one `call_llm(task="compression")` call to extract:
    - `commitment` (user will do)
    - `promise` (Hermes will do)
    - `watch` (tell me when X changes)
    - `curiosity` (topics, books, tools, shows, or open questions the user cared about)
    along with a short `topic` tag and verbatim `evidence` quote. When the same session ends again, the scan reads new messages and checks whether they resolve any of the 20 most recent active follow-ups tracked for that session.
-3. **Serendipity & decision gate (`serendipity.py`)** — Combines open items with:
+3. **Serendipity & decision gate (`core/signals.py`, `core/gate.py`)** — Combines open items with:
    - Dormant **Mnemosyne** memories (`MNEMOSYNE_URL` HTTP API or read-only `mnemosyne.db` fallback)
    - Older non-cron **session titles** from `state.db`
    - Recent **Obsidian Vault** signals (Markdown notes in your configured `vault_path`, optionally scoped with `vault_include_paths`)
+   - Optional **deployment-local signals** (see [Local signal sources](#local-signal-sources))
    
    One auxiliary-LLM gate scores candidates on timeliness, novelty, and user feedback (`liked` / `meh` / `snooze`), returning `send: false` (silence) unless it clears `min_score` (default `7/10`, honoured as configured across `1–10` in both the combined gate and the optional JEV gate). When it does speak, it writes a single natural, grounded message.
 4. **Quiet-hours & daily cap** — Never delivers during quiet hours (`22:00–07:00 America/Chicago`), enforces up to `max_nudges_per_day` (default `5`) nudges per day per channel (home chat and fallback) spaced via `spontaneous_jitter` (`08:30–20:30`), and still scans dirty sessions even after today's delivery cap is spent.
 
 ## Installation
 
-Copy this directory into your Hermes plugins folder (either root `<HERMES_HOME>/plugins/pulse-lite` or profile-specific `<HERMES_HOME>/profiles/<profile>/plugins/pulse-lite`), excluding `.git/`:
+Copy the runtime files — `plugin.yaml`, `__init__.py` and the `core/` package — into your Hermes plugins folder (either root `<HERMES_HOME>/plugins/pulse-lite` or profile-specific `<HERMES_HOME>/profiles/<profile>/plugins/pulse-lite`):
 
 ```bash
 mkdir -p ~/.hermes/plugins/pulse-lite
-cp plugin.yaml __init__.py scanner.py serendipity.py ~/.hermes/plugins/pulse-lite/
+rsync -a --delete --exclude __pycache__ --exclude local_signals.py \
+  plugin.yaml __init__.py core ~/.hermes/plugins/pulse-lite/
 ```
+
+`--exclude local_signals.py` keeps a deployment-local signal source (below) in place across updates.
 
 Enable `pulse-lite` in your profile's `config.yaml` under `plugins.enabled` and grant gateway injection permission so it can deliver nudges into your live home chat, then restart the Hermes gateway:
 
@@ -101,9 +105,45 @@ hermes pulse-lite funnel --hours 72 --json
 
 `funnel` aggregates the window: totals by status, silence breakdowns by detail/reason for `empty`/`quiet`/`capped`/`gated_silent` outcomes, gate-score summary (count/min/max/last/histogram), delivered/pushed/not_live totals, and the 20 most recent events.
 
+### Local signal sources
+
+Host-specific context (a saved-places export, a reading list, a project tracker) plugs in without patching the plugin: put a `local_signals.py` next to the deployed `__init__.py` that defines
+
+```python
+def gather_signals(hermes_home: pathlib.Path, limit: int) -> list[dict]:
+    ...  # each dict needs a unique "signal_key"; other keys are free-form context
+```
+
+Its signals reach the decision gate as `local_signals` supporting context (and as JEV supporting signals). Failures are logged and ignored. The file is deployment-only and never committed here.
+
+## Code layout
+
+The plugin entry point (`__init__.py`) only registers hooks, tools and commands. Logic lives in `core/`, one concern per module:
+
+| Module | Owns |
+| --- | --- |
+| `config` | Plugin settings (`plugins.entries.pulse-lite.settings`), parsed in one place |
+| `clock`, `paths` | Plugin timezone and quiet hours; Hermes home, data dir, config.yaml |
+| `store` | `pulse-lite.db` connection, schema and migrations (`PRAGMA user_version`) |
+| `hermes_state` | Read-only queries against Hermes' `state.db` |
+| `llm` | Auxiliary-model calls and response text extraction |
+| `transcripts` | Session export, rendering, injected-nudge exclusion |
+| `extraction` | Follow-up extraction and reconciliation (one call per scan) |
+| `items` | Dirty queue, tracked items, feedback votes, home chat |
+| `topics` | Topic matching, due dates, open-item eligibility |
+| `signals` | Mnemosyne, past chats, Vault, local signal sources |
+| `gate` | Candidate pool and decision (combined gate or JEV + writer) |
+| `pacing` | Daily caps, spontaneous send window, retention |
+| `ledger` | Tick outcome ledger, delivery states, funnel, verdicts |
+| `host` | Gateway adapters: verified home-chat injection, phone push |
+| `engine` | The tick and manual-nudge pipelines |
+| `runtime`, `scheduler`, `commands` | Bound host context; in-gateway timer; slash/CLI/tool handlers |
+
+Run the tests with `python3 -m unittest discover -s tests`.
+
 ## Dashboard
 
-`dashboard.py` shows recent tick outcomes, gate scores, delivery limits, and tracked items from each profile's database. Done, Snooze, Meh, and Liked use the deployed plugin's own actions. Recent activity identifies confirmed sends and fallback handoffs. You can leave a verdict and optional note, then export labeled examples with `hermes pulse-lite feedback --json`.
+`dashboard.py` (page in `web/dashboard.html`) shows recent tick outcomes, gate scores, delivery limits, and tracked items from each profile's database. Done, Snooze, Meh, and Liked use the deployed plugin's own actions. Recent activity identifies confirmed sends and fallback handoffs. You can leave a verdict and optional note, then export labeled examples with `hermes pulse-lite feedback --json`.
 
 ```bash
 python3 dashboard.py --home ~/.hermes --port 8799   # http://127.0.0.1:8799
@@ -112,7 +152,7 @@ python3 dashboard.py --snapshot dash.html           # static page, data embedded
 
 ## Evals (with Langfuse)
 
-`evals/` tests both prompt-heavy stages (`scanner.PROMPT` extraction and `serendipity.GATE_PROMPT` decision gate + organic voice) and logs datasets, OTLP traces, and numeric scores (`pass`, `grounded`, `voice_clean`) to **Langfuse** (v4 `/api/public/otel/v1/traces`, `/api/public/scores`, `/api/public/datasets`):
+`evals/` tests both prompt-heavy stages (`core/extraction.py` `PROMPT` extraction and `core/gate.py` `GATE_PROMPT` decision gate + organic voice) and logs datasets, OTLP traces, and numeric scores (`pass`, `grounded`, `voice_clean`) to **Langfuse** (v4 `/api/public/otel/v1/traces`, `/api/public/scores`, `/api/public/datasets`):
 
 - `evals/datasets/extraction.json` — small talk (0 items), explicit date commitment, unfinished promise vs finished work, `curiosity` seed, prompt-injection resilience, and verbatim evidence grounding.
 - `evals/datasets/gate.json` — Vault × dormant-memory serendipity hit, low-signal silence, feedback-suppressed topic (`meh`/`snooze`), due-today commitment, and anti-boilerplate checks.

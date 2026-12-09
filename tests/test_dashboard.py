@@ -1,12 +1,13 @@
 """Tests for dashboard.py item actions (Done/Snooze/Meh/Liked).
 
-Actions must execute the deployed plugin's own scanner functions against a
+Actions must execute the deployed plugin's own core functions against a
 per-profile layout: <home>/profiles/<p>/plugins/pulse-lite/ (code) plus
 <home>/profiles/<p>/pulse-lite/pulse-lite.db (data), mirroring a real
 deployment. Run from repo root: python3 -m unittest discover -s tests
 """
 from __future__ import annotations
 
+import importlib
 import json
 import shutil
 import sqlite3
@@ -30,18 +31,42 @@ sys.path.insert(0, str(ROOT))
 import dashboard  # noqa: E402
 
 
-class DashboardActionTests(unittest.TestCase):
+def _make_profile_plugin(profile_home: Path) -> None:
+    """Copy the runtime plugin (`__init__.py` + `core/`) into a profile."""
+    plugin_dir = profile_home / "plugins" / "pulse-lite"
+    plugin_dir.mkdir(parents=True)
+    shutil.copy(ROOT / "__init__.py", plugin_dir / "__init__.py")
+    shutil.copytree(ROOT / "core", plugin_dir / "core",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+
+
+class _PluginFixture:
+    """Loads the profile's deployed plugin and exposes its core modules."""
+
+    def _load_plugin(self):
+        self.pkg = dashboard.profile_plugin(self.db)
+        for name in ("clock", "config", "engine", "host", "items", "ledger",
+                     "pacing", "runtime", "store"):
+            setattr(self, name, importlib.import_module(f"{self.pkg.__name__}.core.{name}"))
+
+    def _do_nudge(self):
+        """The manual nudge as the tool/slash path wires it (runtime CTX)."""
+        return self.engine.nudge(self.config.Settings(), inject=self.runtime.injector())
+
+    def _prune(self, now):
+        with self.store.transaction() as conn:
+            self.pacing.prune(conn, now)
+
+
+class DashboardActionTests(_PluginFixture, unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="pulse-dash-test-"))
         self.home = self.tmp / "home"
         self.profile_home = self.home / "profiles" / "testp"
-        plugin_dir = self.profile_home / "plugins" / "pulse-lite"
-        plugin_dir.mkdir(parents=True)
-        for name in ("__init__.py", "scanner.py", "serendipity.py"):
-            shutil.copy(ROOT / name, plugin_dir / name)
+        _make_profile_plugin(self.profile_home)
         self.db = self.profile_home / "pulse-lite" / "pulse-lite.db"
         self.db.parent.mkdir(parents=True, exist_ok=True)
-        self.scanner = dashboard._load_scanner(self.db)
+        self._load_plugin()
 
     def tearDown(self):
         # Unique tmp plugin dirs per test: cached modules stay harmless.
@@ -49,7 +74,7 @@ class DashboardActionTests(unittest.TestCase):
         _sh.rmtree(self.tmp, ignore_errors=True)
 
     def _insert_item(self, topic="acoustic panels"):
-        conn = self.scanner.connect()
+        conn = self.store.connect()
         try:
             cur = conn.execute(
                 "INSERT INTO items(kind, topic, text, evidence, due, explicit,"
@@ -107,11 +132,11 @@ class DashboardActionTests(unittest.TestCase):
         self.assertEqual(self._feedback(), [("meh", "crypto prices")])
 
     def test_tick_feedback_action_records_verdict(self):
-        self.scanner.record_tick_event({
+        self.ledger.record_event({
             "status": "empty", "score": 5, "reason": "weak hook",
             "candidate": "docker disk: Checking Docker container disk usage",
             "candidate_count": 2})
-        conn = self.scanner.connect()
+        conn = self.store.connect()
         try:
             event_id = conn.execute(
                 "SELECT id FROM tick_events ORDER BY id DESC LIMIT 1"
@@ -150,10 +175,10 @@ class DashboardActionTests(unittest.TestCase):
 
     def test_recent_event_resolves_item_ids_to_item_text(self):
         item_id = self._insert_item(topic="passport renewal")
-        self.scanner.record_tick_event({
+        self.ledger.record_event({
             "status": "pushed", "score": 8, "item_ids": [item_id],
             "candidate_count": 1})
-        conn = self.scanner.connect()
+        conn = self.store.connect()
         try:
             event_id = conn.execute(
                 "SELECT id FROM tick_events ORDER BY id DESC LIMIT 1"
@@ -170,7 +195,7 @@ class DashboardActionTests(unittest.TestCase):
         self.assertEqual(event["items"][0]["text"], "t")
 
     def test_silence_reason_surfaces_as_cause(self):
-        self.scanner.record_tick_event({
+        self.ledger.record_event({
             "status": "empty", "score": 4,
             "reason": "No candidate cleared the JEV send threshold.",
             "detail": "decision gate held back (score 4/5)",
@@ -180,7 +205,7 @@ class DashboardActionTests(unittest.TestCase):
                          {"No candidate cleared the JEV send threshold.": 1})
 
     def test_silence_without_reason_falls_back_to_detail(self):
-        self.scanner.record_tick_event({
+        self.ledger.record_event({
             "status": "empty", "detail": "waiting for spontaneous window (7:22 PM)"})
         data = dashboard.profile_data("testp", self.db, 24)
         self.assertEqual(data["events"]["silence_by_cause"],
@@ -199,26 +224,22 @@ class DashboardActionTests(unittest.TestCase):
         self.assertEqual(self._row(item_id)[0], "open")
 
 
-class DashboardHTTPAndLedgerTests(unittest.TestCase):
+class DashboardHTTPAndLedgerTests(_PluginFixture, unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="pulse-dash-http-"))
         self.home = self.tmp / "home"
         self.profile_home = self.home / "profiles" / "testp"
-        plugin_dir = self.profile_home / "plugins" / "pulse-lite"
-        plugin_dir.mkdir(parents=True)
-        for name in ("__init__.py", "scanner.py", "serendipity.py"):
-            shutil.copy(ROOT / name, plugin_dir / name)
+        _make_profile_plugin(self.profile_home)
         self.db = self.profile_home / "pulse-lite" / "pulse-lite.db"
         self.db.parent.mkdir(parents=True, exist_ok=True)
-        self.scanner = dashboard._load_scanner(self.db)
-        self.pkg = sys.modules[self.scanner.__package__]
+        self._load_plugin()
 
     def tearDown(self):
-        self.pkg._CTX = None
+        self.runtime.CTX = None
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _insert_item(self, topic="acoustic panels", status="open"):
-        conn = self.scanner.connect()
+        conn = self.store.connect()
         try:
             cur = conn.execute(
                 "INSERT INTO items(kind, topic, text, evidence, due, explicit,"
@@ -308,7 +329,7 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
 
             # store_error maps to HTTP 500 ok:false
             with patch.object(
-                self.scanner, "close_item",
+                self.items, "close_item",
                 return_value={"status": "store_error", "error": "disk full"},
             ):
                 code_err, p_err = self._post_action(
@@ -319,7 +340,7 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
             self.assertEqual(p_err["status"], "store_error")
 
             with patch.object(
-                self.scanner, "record_vote",
+                self.items, "record_vote",
                 return_value={"status": "store_error", "error": "locked"},
             ):
                 code_v, p_v = self._post_action(
@@ -334,7 +355,7 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
 
     def test_done_rolls_back_when_recording_feedback_fails(self):
         item_id = self._insert_item()
-        conn = self.scanner.connect()
+        conn = self.store.connect()
         try:
             conn.execute("CREATE TRIGGER reject_feedback BEFORE INSERT ON feedback"
                          " BEGIN SELECT RAISE(ABORT, 'feedback write failed'); END")
@@ -344,11 +365,11 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
         with self.assertRaises(dashboard.ActionError) as action:
             dashboard.execute_action(self.home, "testp", "done", item_id=item_id)
         self.assertEqual(action.exception.http_status, 500)
-        self.assertEqual(self.scanner.recent_items()[0]["id"], item_id)
+        self.assertEqual(self.items.recent_items()[0]["id"], item_id)
 
     def test_manual_nudge_not_live_and_failures_are_unsent_with_retained_metadata(self):
         item_id = self._insert_item(topic="passport renewal")
-        self.scanner.set_home("agent:testp:local:dm:s1")
+        self.items.set_home("agent:testp:local:dm:s1")
         digest = {
             "status": "ok", "count": 1, "text": "Hey, did you renew your passport?",
             "item_ids": [item_id], "signal_key": "", "score": 8,
@@ -356,28 +377,28 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
             "candidate": "passport renewal: Renew passport this week",
         }
         # Manual not_live (ctx present, injection unavailable/offline)
-        self.pkg._CTX = types.SimpleNamespace(inject_message=lambda *a, **kw: False)
-        with patch.object(self.scanner, "build_digest", return_value=digest):
-            res = self.pkg._do_nudge()
+        self.runtime.CTX = types.SimpleNamespace(inject_message=lambda *a, **kw: False)
+        with patch.object(self.engine, "compose", return_value=digest):
+            res = self._do_nudge()
         self.assertEqual(res["status"], "not_live")
 
         # Manual no_ctx failure
-        self.pkg._CTX = None
-        with patch.object(self.scanner, "build_digest", return_value=digest):
-            res_no_ctx = self.pkg._do_nudge()
+        self.runtime.CTX = None
+        with patch.object(self.engine, "compose", return_value=digest):
+            res_no_ctx = self._do_nudge()
         self.assertEqual(res_no_ctx["status"], "no_ctx")
 
         # Manual permission_denied failure
-        self.pkg._CTX = types.SimpleNamespace(
+        self.runtime.CTX = types.SimpleNamespace(
             inject_message=lambda *a, **kw: False,
             _gateway_injection_allowed=lambda: False,
         )
-        with patch.object(self.scanner, "build_digest", return_value=digest):
-            res_perm = self.pkg._do_nudge()
+        with patch.object(self.engine, "compose", return_value=digest):
+            res_perm = self._do_nudge()
         self.assertEqual(res_perm["status"], "permission_denied")
 
         # Inspect tick_events directly
-        conn = self.scanner.connect()
+        conn = self.store.connect()
         try:
             rows = conn.execute(
                 "SELECT id, source, status, channel, message, candidate, score, reason"
@@ -389,16 +410,20 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
         for ev_id, src, st, ch, msg, cand, score, reason in rows:
             self.assertEqual(src, "nudge")
             self.assertEqual(ch, "")  # never records channel=fallback
-            self.assertEqual(msg, "Hey, did you renew your passport?")
-            self.assertEqual(cand, "passport renewal: Renew passport this week")
-            self.assertEqual(score, 8.0)
-            self.assertEqual(reason, "due soon")
+            if st == "no_ctx":
+                # no_ctx is decided before composing, so nothing was drafted.
+                self.assertEqual((msg, cand, score, reason), ("", "", None, ""))
+            else:
+                self.assertEqual(msg, "Hey, did you renew your passport?")
+                self.assertEqual(cand, "passport renewal: Renew passport this week")
+                self.assertEqual(score, 8.0)
+                self.assertEqual(reason, "due soon")
             # Eligible verdicts reject sent verdicts on unsent manual failures
-            rejected = self.scanner.record_tick_feedback(ev_id, "worth_it")
+            rejected = self.ledger.record_feedback(ev_id, "worth_it")
             self.assertEqual(rejected["status"], "ineligible_verdict")
-            rejected2 = self.scanner.record_tick_feedback(ev_id, "not_worth_it")
+            rejected2 = self.ledger.record_feedback(ev_id, "not_worth_it")
             self.assertEqual(rejected2["status"], "ineligible_verdict")
-            ok = self.scanner.record_tick_feedback(ev_id, "good_silent", note="offline")
+            ok = self.ledger.record_feedback(ev_id, "good_silent", note="offline")
             self.assertEqual(ok["status"], "ok")
 
         # Dashboard profile_data classifies them as unsent, not confirmed/handoff
@@ -409,14 +434,14 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
             self.assertEqual(ev["delivery_state"], "unsent")
             self.assertEqual(ev["eligible_verdicts"], ["good_silent", "should_have_spoken"])
 
-        self.pkg._CTX = types.SimpleNamespace(inject_message=lambda *a, **kw: True)
-        with patch.object(self.scanner, "build_digest", return_value=digest):
-            self.assertEqual(self.pkg._do_nudge()["status"], "deferred")
+        self.runtime.CTX = types.SimpleNamespace(inject_message=lambda *a, **kw: True)
+        with patch.object(self.engine, "compose", return_value=digest):
+            self.assertEqual(self._do_nudge()["status"], "deferred")
         unverified = dashboard.profile_data("testp", self.db, 24)["events"]["recent"][0]
         self.assertEqual(unverified["delivery_state"], "unverified")
         self.assertEqual(unverified["eligible_verdicts"], [])
 
-    def test_scheduled_fallback_handoff_distinguished_from_confirmed_and_legacy_manual(self):
+    def test_scheduled_fallback_handoff_distinguished_from_confirmed(self):
         item_id = self._insert_item(topic="studio monitors")
         digest = {
             "status": "ok", "count": 1, "text": "Checking on those studio monitors.",
@@ -424,84 +449,65 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
             "reason": "timely", "candidate_count": 1,
             "candidate": "studio monitors: Compare monitor stands",
         }
-        self.scanner.set_home("agent:testp:local:dm:s1")
+        self.items.set_home("agent:testp:local:dm:s1")
         now_dt = datetime(2026, 12, 8, 12, 0, tzinfo=ZoneInfo("America/Chicago"))
-        with patch.object(self.scanner, "_chicago_now", return_value=now_dt), \
-                patch.object(self.scanner, "build_digest", return_value=digest):
-            tick_handoff = self.scanner.tick(
-                inject=lambda _t: False, allow_bot_chat_fallback=True,
-                spontaneous_jitter=False,
-            )
-            tick_confirmed = self.scanner.tick(
-                inject=lambda _t: True, allow_bot_chat_fallback=True,
-                spontaneous_jitter=False,
-            )
+        settings = self.config.Settings(allow_bot_chat_fallback=True, spontaneous_jitter=False)
+        Outcome = self.host.InjectionOutcome
+        with patch.object(self.clock, "now", return_value=now_dt), \
+                patch.object(self.engine, "compose", return_value=digest):
+            tick_handoff = self.engine.tick(
+                settings, inject=lambda _t: Outcome.UNAVAILABLE)
+            tick_confirmed = self.engine.tick(
+                settings, inject=lambda _t: Outcome.DELIVERED)
         self.assertEqual(tick_handoff["status"], "not_live")
         self.assertEqual(tick_handoff["digest"], "Checking on those studio monitors.")
+        self.assertEqual(tick_handoff["channel"], "fallback")
         self.assertEqual(tick_confirmed["status"], "delivered")
+        self.assertEqual(tick_confirmed["channel"], "home")
 
-        # Seed a legacy pre-fix manual not_live row that wrongly recorded channel='fallback'
-        conn = self.scanner.connect()
+        conn = self.store.connect()
         try:
-            conn.execute(
-                "INSERT INTO tick_events(ts, day, source, status, detail, channel,"
-                " message, candidate) VALUES(?, '2026-12-08', 'nudge', 'not_live',"
-                " 'legacy manual', 'fallback', 'draft text', 'cand')",
-                (time.time(),),
-            )
-            conn.commit()
             events = conn.execute(
                 "SELECT id, source, status, channel FROM tick_events ORDER BY id"
             ).fetchall()
         finally:
             conn.close()
 
-        handoff_id, confirmed_id, legacy_manual_id = [e[0] for e in events]
+        handoff_id, confirmed_id = [e[0] for e in events]
         self.assertEqual(events[0][1:], ("tick", "not_live", "fallback"))
         self.assertEqual(events[1][1:], ("tick", "delivered", "home"))
-        self.assertEqual(events[2][1:], ("nudge", "not_live", "fallback"))
 
         # Handoffs have no confirmed outcome to label.
         self.assertEqual(
-            self.scanner.record_tick_feedback(confirmed_id, "good_silent")["status"],
+            self.ledger.record_feedback(confirmed_id, "good_silent")["status"],
             "ineligible_verdict",
         )
         self.assertEqual(
-            self.scanner.record_tick_feedback(confirmed_id, "worth_it")["status"],
+            self.ledger.record_feedback(confirmed_id, "worth_it")["status"],
             "ok",
         )
         self.assertEqual(
-            self.scanner.record_tick_feedback(handoff_id, "worth_it")["status"],
+            self.ledger.record_feedback(handoff_id, "worth_it")["status"],
             "ineligible_verdict",
         )
         self.assertEqual(
-            self.scanner.record_tick_feedback(handoff_id, "good_silent")["status"],
+            self.ledger.record_feedback(handoff_id, "good_silent")["status"],
             "ineligible_verdict",
-        )
-        self.assertEqual(
-            self.scanner.record_tick_feedback(legacy_manual_id, "worth_it")["status"],
-            "ineligible_verdict",
-        )
-        self.assertEqual(
-            self.scanner.record_tick_feedback(legacy_manual_id, "should_have_spoken")["status"],
-            "ok",
         )
 
-        # Dashboard & funnel distinguish confirmed vs fallback_handoff vs unsent
+        # Dashboard & funnel distinguish confirmed vs fallback_handoff
         data = dashboard.profile_data("testp", self.db, 24)
         ev = data["events"]
         self.assertEqual(ev["confirmed_sent"], 1)
         self.assertEqual(ev["fallback_handoffs"], 1)
         self.assertEqual(ev["by_outcome"]["delivered"], 1)
         self.assertEqual(ev["by_outcome"]["fallback_handoff"], 1)
-        self.assertEqual(ev["by_outcome"]["not_live"], 1)
         by_id = {e["id"]: e for e in ev["recent"]}
         self.assertEqual(by_id[confirmed_id]["delivery_state"], "confirmed")
         self.assertEqual(by_id[handoff_id]["delivery_state"], "fallback_handoff")
         self.assertEqual(by_id[handoff_id]["eligible_verdicts"], [])
-        self.assertEqual(by_id[legacy_manual_id]["delivery_state"], "unsent")
 
-        funnel = self.scanner.funnel(hours=24)
+        funnel = self.ledger.funnel(hours=24)
         self.assertEqual(funnel["confirmed_sent"], 1)
         self.assertEqual(funnel["fallback_handoffs"], 1)
 
@@ -511,12 +517,45 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
         self.assertIn("handed off to fallback", html)
         self.assertIn("Chat wasn't open — not sent", html)
 
+    def test_legacy_manual_not_live_row_with_fallback_channel_stays_unsent(self):
+        # Databases from before schema v2 hold manual not_live rows that wrongly
+        # recorded channel='fallback'. A manual nudge never hands off to Bot
+        # Chat, so the upgrade clears that channel and the row stays unsent.
+        conn = self.store.connect()
+        try:
+            legacy_manual_id = conn.execute(
+                "INSERT INTO tick_events(ts, day, source, status, detail, channel,"
+                " message, candidate) VALUES(?, '2026-12-08', 'nudge', 'not_live',"
+                " 'legacy manual', 'fallback', 'draft text', 'cand')",
+                (time.time(),),
+            ).lastrowid
+            conn.execute("PRAGMA user_version = 1")  # simulate a pre-v2 database
+            conn.commit()
+        finally:
+            conn.close()
+        self.store.connect().close()  # the upgrade runs on the next connection
+
+        self.assertEqual(
+            self.ledger.record_feedback(legacy_manual_id, "worth_it")["status"],
+            "ineligible_verdict",
+        )
+        self.assertEqual(
+            self.ledger.record_feedback(legacy_manual_id, "should_have_spoken")["status"],
+            "ok",
+        )
+        ev = dashboard.profile_data("testp", self.db, 24)["events"]
+        self.assertEqual(ev["fallback_handoffs"], 0)
+        self.assertEqual(ev["by_outcome"]["not_live"], 1)
+        by_id = {e["id"]: e for e in ev["recent"]}
+        self.assertEqual(by_id[legacy_manual_id]["delivery_state"], "unsent")
+        self.assertEqual(self.ledger.funnel(hours=24)["fallback_handoffs"], 0)
+
     def test_feedback_export_survives_prune_keeps_window_and_legacy_orphans(self):
         now = time.time()
         old_ts = now - 40 * 86400
-        conn = self.scanner.connect()
+        conn = self.store.connect()
         try:
-            # 1) Old labeled event (should survive _prune and stay out of recent windows)
+            # 1) Old labeled event (should survive prune and stay out of recent windows)
             cur1 = conn.execute(
                 "INSERT INTO tick_events(ts, day, source, status, detail, score,"
                 " reason, channel, message, candidate)"
@@ -525,7 +564,7 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
                 (old_ts,),
             )
             old_labeled_id = cur1.lastrowid
-            # 2) Old unlabeled event (should be deleted by _prune)
+            # 2) Old unlabeled event (should be deleted by prune)
             cur2 = conn.execute(
                 "INSERT INTO tick_events(ts, day, source, status, detail, channel)"
                 " VALUES(?, '2026-10-20', 'tick', 'empty', 'stale silent', '')",
@@ -543,14 +582,14 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
             conn.close()
 
         self.assertEqual(
-            self.scanner.record_tick_feedback(old_labeled_id, "worth_it", note="timely")["status"],
+            self.ledger.record_feedback(old_labeled_id, "worth_it", note="timely")["status"],
             "ok",
         )
 
         # Run routine 30-day prune
-        conn = self.scanner.connect()
+        self._prune(now)
+        conn = self.store.connect()
         try:
-            self.scanner._prune(conn, now)
             remaining_ids = {
                 r[0] for r in conn.execute("SELECT id FROM tick_events").fetchall()
             }
@@ -561,11 +600,11 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
         self.assertNotIn(old_unlabeled_id, remaining_ids)
 
         # Recent window semantics: 30d window excludes the 40d-old retained event
-        self.assertEqual(self.scanner.funnel(hours=24 * 30)["total_ticks"], 0)
+        self.assertEqual(self.ledger.funnel(hours=24 * 30)["total_ticks"], 0)
         self.assertEqual(dashboard.profile_data("testp", self.db, 24 * 30)["events"]["total"], 0)
 
         # Both the surviving labeled event AND the pre-fix orphan export cleanly
-        exported = self.scanner.tick_feedback_list(limit=10)
+        exported = self.ledger.feedback_list(limit=10)
         self.assertEqual(len(exported), 2)
         by_ev = {row["event_id"]: row for row in exported}
         self.assertEqual(by_ev[old_labeled_id]["verdict"], "worth_it")
@@ -600,7 +639,7 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
 
         now = time.time()
         old_ts = now - 40 * 86400
-        conn = self.scanner.connect()
+        conn = self.store.connect()
         try:
             indexes = {r[1] for r in conn.execute("PRAGMA index_list(tick_feedback)")}
             self.assertIn("idx_tick_feedback_event_id", indexes)
@@ -614,25 +653,26 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
         finally:
             conn.close()
 
-        # Case 1: _prune holds BEGIN IMMEDIATE first -> record_tick_feedback blocks then sees not_found (no orphan!)
-        prune_conn = self.scanner.connect()
+        # Case 1: prune holds BEGIN IMMEDIATE first -> record_tick_feedback blocks then sees not_found (no orphan!)
+        prune_conn = self.store.connect()
         prune_conn.execute("BEGIN IMMEDIATE")
         result_box = {}
         t1 = threading.Thread(
             target=lambda: result_box.update(
-                {"res": self.scanner.record_tick_feedback(ev_prune_first, "good_silent")}
+                {"res": self.ledger.record_feedback(ev_prune_first, "good_silent")}
             )
         )
         t1.start()
         time.sleep(0.05)  # allow t1 to hit BEGIN IMMEDIATE wait
         self.assertEqual(result_box, {})
-        self.scanner._prune(prune_conn, now)
+        self.pacing.prune(prune_conn, now)  # caller owns the transaction
+        prune_conn.commit()
         prune_conn.close()
         t1.join(timeout=5)
         self.assertEqual(result_box["res"]["status"], "not_found")
 
-        # Case 2: label transaction holds BEGIN IMMEDIATE first -> _prune blocks, then preserves ev_label_first
-        conn = self.scanner.connect()
+        # Case 2: label transaction holds BEGIN IMMEDIATE first -> prune blocks, then preserves ev_label_first
+        conn = self.store.connect()
         try:
             cur_b = conn.execute(
                 "INSERT INTO tick_events(ts, day, source, status, detail, channel, message, candidate)"
@@ -644,7 +684,7 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
         finally:
             conn.close()
 
-        label_conn = self.scanner.connect()
+        label_conn = self.store.connect()
         label_conn.execute("BEGIN IMMEDIATE")
         label_conn.execute(
             "INSERT INTO tick_feedback(event_id, verdict, note, created_at)"
@@ -654,11 +694,9 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
         prune_done = threading.Event()
 
         def _run_prune():
-            pconn = self.scanner.connect()
             try:
-                self.scanner._prune(pconn, now)
+                self._prune(now)
             finally:
-                pconn.close()
                 prune_done.set()
 
         t2 = threading.Thread(target=_run_prune)
@@ -670,13 +708,53 @@ class DashboardHTTPAndLedgerTests(unittest.TestCase):
         t2.join(timeout=5)
         self.assertTrue(prune_done.is_set())
 
-        exported = self.scanner.tick_feedback_list(limit=10)
+        exported = self.ledger.feedback_list(limit=10)
         by_ev = {r["event_id"]: r for r in exported}
         self.assertNotIn(ev_prune_first, by_ev)
         self.assertIn(ev_label_first, by_ev)
         self.assertEqual(by_ev[ev_label_first]["candidate"], "topic B")
         self.assertIn(77777, by_ev)
         self.assertEqual(by_ev[77777]["note"], "legacy row")
+
+    def test_dashboard_exposes_tabs_filters_and_expanded_windows(self):
+        for idx in range(20):
+            self._insert_item(topic=f"topic-{idx % 4}")
+        for idx in range(50):
+            self.ledger.record_event({
+                "status": "empty", "score": 3 + (idx % 5),
+                "reason": f"reason-{idx}", "candidate": f"topic-{idx % 4}: item",
+                "candidate_count": 1,
+            })
+
+        data = dashboard.profile_data("testp", self.db, 24)
+        self.assertEqual(len(data["open_items"]), 20)
+        self.assertEqual(len(data["events"]["recent"]), 50)
+
+        html = dashboard.render_page().decode("utf-8")
+        for needle in (
+            'role="tablist"',
+            "Overview",
+            "Tracked items",
+            "Recent activity",
+            "itemSearch",
+            "itemTopicFilter",
+            "data-item-kind",
+            "data-item-state",
+            "actSearch",
+            "actVerdictFilter",
+            "actSourceFilter",
+            "actScoreFilter",
+            "data-act-outcome",
+            "data-profile-tab",
+        ):
+            self.assertIn(needle, html)
+
+        snapshot = dashboard.render_page({"generated_at": time.time(),
+                                          "home": str(self.home),
+                                          "hours": 24,
+                                          "profiles": [data]}).decode("utf-8")
+        self.assertIn("window.__PULSE_DATA__ =", snapshot)
+        self.assertIn("Tracked items", snapshot)
 
 
 if __name__ == "__main__":

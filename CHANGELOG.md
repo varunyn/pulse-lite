@@ -7,7 +7,7 @@ and versions follow `plugin.yaml`. `v0.1.0` and `v0.2.0` are git tags; the
 intermediate `0.2.1`–`0.3.3` versions were deployment milestones of the same
 codebase and are listed here so the history stays in one place.
 
-## [Unreleased]
+## [0.4.0] - Unreleased
 
 ### Added
 
@@ -22,11 +22,79 @@ codebase and are listed here so the history stays in one place.
   profile.
 
 - **Local dashboard** (`dashboard.py`): view each profile's tick outcomes,
-  silence reasons, gate scores, and delivery limits. Manage tracked items
+  silence reasons, gate scores, and delivery limits, with tabs, search and
+  filters for tracked items and recent activity. Manage tracked items
   and export per-tick verdicts as labeled eval data.
+  The overview lists what needs attention first:
+  - a closed or missing home chat, and where nudges go instead;
+  - failed checks, and a disabled plugin or scheduler.
+
+  The reading queue marks sessions that are missing from `state.db` or
+  waiting to retry.
+
+  A Today panel shows cap usage per channel, the next check-in with a
+  countdown, the fallback channel, send and quiet hours, and the gate
+  threshold, all read from the profile's real settings. The overview also
+  has a 7-day sent-nudges chart, a reading queue with chat titles, and item
+  lifecycle counts. Gate scores are ordered and dimmed below `min_score`.
+  The page follows the OS light/dark theme or a manual toggle, keeps the last
+  data with a "can't reach server" indicator when a refresh fails, pauses
+  polling in background tabs, and supports the `/` (search) and `r`
+  (refresh) shortcuts. Long texts can be expanded instead of being
+  truncated.
+
+### Changed
+
+- `pulselite_nudge` no longer advertises a `limit` parameter (it was ignored).
+- **Modular codebase**: `scanner.py` (2k lines), `serendipity.py` and the
+  logic in `__init__.py` are replaced by a `core/` package with one owner per
+  concern (`config`, `store`, `extraction`, `transcripts`, `items`, `topics`,
+  `signals`, `gate`, `pacing`, `ledger`, `host`, `engine`, ...). The plugin
+  entry point only registers hooks, tools and commands. Deployments now sync
+  `plugin.yaml`, `__init__.py` and `core/`.
+- **One delivery path**: the manual nudge (`pulselite_nudge`, `/pulselite
+  nudge`) and the tick share the same compose and send bookkeeping instead of
+  two implementations.
+- **One settings parser** (`core/config.py`) for every `config_schema` option;
+  `jev_gate_enabled` is read through the host config like every other option.
+- **One schema owner** (`core/store.py`): migrations run once per database
+  (`PRAGMA user_version`) instead of DDL and commits on every connection.
+- **Dashboard**: the page moved to `web/dashboard.html`; the read model uses
+  the plugin's own ledger aggregation instead of a second implementation.
+- **Deployment-local signal sources**: an optional, uncommitted
+  `local_signals.py` next to the deployed `__init__.py` feeds the gate, so
+  host-specific context no longer requires patching plugin modules.
 
 ### Fixed
 
+- **Scan queue starvation**: a queued session whose scan kept failing stayed
+  at the head of the oldest-first queue, so every tick retried it and newer
+  sessions were never read. This happened on the daily profile, where 17
+  ended `local-*` sessions that Hermes never persisted blocked all
+  extraction. Sessions absent from `state.db` now leave the queue as
+  `missing` without an export. Other retryable failures back off, doubling
+  from 30 min up to 12 h, and queue behind fresh sessions. A new end of
+  that session resets the backoff (schema v3 adds `dirty.attempts` and
+  `dirty.retry_at`).
+- A dry-run `pulse-lite tick` no longer moves today's real send window when
+  the gate holds back.
+- A model reply that both resolved a tracked item and re-extracted it in the
+  same scan reopened it as a fresh copy (dedupe ran after resolutions).
+- A non-mapping `plugins`/`platforms` section in `config.yaml` crashed
+  `pulse-lite status`; such sections now read as unset.
+- Ticks no longer spend a decision-gate call when no home chat is set, or
+  when there is no injector and Bot Chat fallback is off.
+- Id-less Mnemosyne memories were keyed with Python's per-process salted
+  `hash()`, so their 21-day cooldown never survived a restart; keys are now a
+  stable digest.
+- The `transcript_chars` setting was ignored; scans now honour it.
+- `tick` dry runs ignored the configured `min_score` and other settings.
+- The decision gate read model replies with a weaker text extractor than
+  extraction (content-part lists were dropped); both now use `llm.text_of`.
+- `close_item` / `snooze_item` read and update the item atomically.
+- Delivery results carry an explicit `channel`; the ledger no longer infers
+  "unverified" by comparing detail text.
+- `/pulselite home` no longer mentions Telegram as the fallback.
 - Incremental scans reconcile existing follow-ups when a later exchange
   in the same session completes or cancels them. Different reminders can
   share the same evidence wording.

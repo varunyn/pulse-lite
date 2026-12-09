@@ -1,4 +1,4 @@
-"""Focused regression tests for serendipity.gather_mnemosyne_memories.
+"""Focused regression tests for signals.gather_mnemosyne_memories.
 
 Tests API pagination, bounded work, API-first fallback, SQLite scope/global
 handling, working_memory fallback when episodic_memory has only ineligible
@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PKG_NAME = "pulse_lite_under_test"
 
 
-def _load_serendipity():
+def _load_signals():
     if PKG_NAME not in sys.modules:
         spec = importlib.util.spec_from_file_location(
             PKG_NAME, ROOT / "__init__.py", submodule_search_locations=[str(ROOT)]
@@ -35,10 +35,10 @@ def _load_serendipity():
         mod = importlib.util.module_from_spec(spec)
         sys.modules[PKG_NAME] = mod
         spec.loader.exec_module(mod)
-    return importlib.import_module(f"{PKG_NAME}.serendipity")
+    return importlib.import_module(f"{PKG_NAME}.core.signals")
 
 
-serendipity = _load_serendipity()
+signals = _load_signals()
 
 
 def _make_item(
@@ -106,8 +106,8 @@ class TestMnemosyneGathering(unittest.TestCase):
         return path
 
     def test_limit_zero_returns_empty_without_io(self):
-        with patch.object(serendipity.urllib.request, "urlopen", side_effect=AssertionError("should not call API")):
-            self.assertEqual(serendipity.gather_mnemosyne_memories(self.profile_home, limit=0), [])
+        with patch.object(signals.urllib.request, "urlopen", side_effect=AssertionError("should not call API")):
+            self.assertEqual(signals.gather_mnemosyne_memories(self.profile_home, limit=0), [])
 
     def test_api_paginates_past_other_profiles_and_ineligible_items(self):
         page1 = [
@@ -133,8 +133,8 @@ class TestMnemosyneGathering(unittest.TestCase):
                 return _FakeResponse({"items": page1})
             return _FakeResponse({"items": page2})
 
-        with patch.object(serendipity.urllib.request, "urlopen", side_effect=fake_urlopen):
-            results = serendipity.gather_mnemosyne_memories(self.profile_home, limit=5)
+        with patch.object(signals.urllib.request, "urlopen", side_effect=fake_urlopen):
+            results = signals.gather_mnemosyne_memories(self.profile_home, limit=5)
 
         self.assertEqual(len(requested_urls), 2)
         self.assertIn("sort=importance", requested_urls[0])
@@ -149,7 +149,7 @@ class TestMnemosyneGathering(unittest.TestCase):
         # Mock ignores offset and returns identical full page of ineligible rows.
         full_ineligible = [
             _make_item(f"d-{i}", f"DAILY_{i}", session_id="hermes_agent:daily:local:dm:1")
-            for i in range(serendipity._MNEMOSYNE_API_PAGE_SIZE)
+            for i in range(signals.MNEMOSYNE_API_PAGE_SIZE)
         ]
         calls = []
 
@@ -157,8 +157,8 @@ class TestMnemosyneGathering(unittest.TestCase):
             calls.append(req.full_url)
             return _FakeResponse({"items": full_ineligible})
 
-        with patch.object(serendipity.urllib.request, "urlopen", side_effect=repeat_urlopen):
-            res = serendipity.gather_mnemosyne_memories(self.profile_home, limit=5)
+        with patch.object(signals.urllib.request, "urlopen", side_effect=repeat_urlopen):
+            res = signals.gather_mnemosyne_memories(self.profile_home, limit=5)
         self.assertEqual(res, [])
         self.assertEqual(len(calls), 2)  # stops immediately once page 2 yields 0 new keys
 
@@ -168,19 +168,19 @@ class TestMnemosyneGathering(unittest.TestCase):
 
         def endless_urlopen(req, timeout=2.0):
             calls.append(req.full_url)
-            base = page_idx["n"] * serendipity._MNEMOSYNE_API_PAGE_SIZE
+            base = page_idx["n"] * signals.MNEMOSYNE_API_PAGE_SIZE
             page_idx["n"] += 1
             return _FakeResponse({
                 "items": [
                     _make_item(f"d-{base + i}", f"DAILY_{base + i}", session_id="hermes_agent:daily:local:dm:1")
-                    for i in range(serendipity._MNEMOSYNE_API_PAGE_SIZE)
+                    for i in range(signals.MNEMOSYNE_API_PAGE_SIZE)
                 ]
             })
 
-        with patch.object(serendipity.urllib.request, "urlopen", side_effect=endless_urlopen):
-            res = serendipity.gather_mnemosyne_memories(self.profile_home, limit=5)
+        with patch.object(signals.urllib.request, "urlopen", side_effect=endless_urlopen):
+            res = signals.gather_mnemosyne_memories(self.profile_home, limit=5)
         self.assertEqual(res, [])
-        self.assertEqual(len(calls), serendipity._MNEMOSYNE_API_MAX_PAGES)
+        self.assertEqual(len(calls), signals.MNEMOSYNE_API_MAX_PAGES)
 
     def test_repeated_api_page_falls_back_to_sqlite(self):
         with closing(sqlite3.connect(self._db_path())) as db, db:
@@ -193,10 +193,10 @@ class TestMnemosyneGathering(unittest.TestCase):
             )
         page = {"items": [
             _make_item(f"foreign-{index}", "OTHER", session_id="agent:daily:1")
-            for index in range(serendipity._MNEMOSYNE_API_PAGE_SIZE)
+            for index in range(signals.MNEMOSYNE_API_PAGE_SIZE)
         ]}
-        with patch.object(serendipity.urllib.request, "urlopen", return_value=_FakeResponse(page)):
-            results = serendipity.gather_mnemosyne_memories(self.profile_home)
+        with patch.object(signals.urllib.request, "urlopen", return_value=_FakeResponse(page)):
+            results = signals.gather_mnemosyne_memories(self.profile_home)
         self.assertEqual([item["signal_key"] for item in results], ["mnemosyne:local"])
 
     def test_api_importance_zero_excluded_and_none_defaults_to_half(self):
@@ -205,8 +205,8 @@ class TestMnemosyneGathering(unittest.TestCase):
             _make_item("n-1", "NONE_IMP", importance=None, timestamp="2026-10-01T00:00:00"),
             _make_item("h-1", "HIGH_IMP", importance=0.95, timestamp="2026-10-02T00:00:00"),
         ]
-        with patch.object(serendipity.urllib.request, "urlopen", return_value=_FakeResponse({"items": items})):
-            results = serendipity.gather_mnemosyne_memories(self.profile_home, limit=10)
+        with patch.object(signals.urllib.request, "urlopen", return_value=_FakeResponse({"items": items})):
+            results = signals.gather_mnemosyne_memories(self.profile_home, limit=10)
         self.assertEqual([r["signal_key"] for r in results], ["mnemosyne:h-1", "mnemosyne:n-1"])
         self.assertEqual(results[1]["importance"], 0.5)
 
@@ -222,8 +222,8 @@ class TestMnemosyneGathering(unittest.TestCase):
         db.commit()
         db.close()
 
-        with patch.object(serendipity.urllib.request, "urlopen", return_value=_FakeResponse({"items": []})):
-            results = serendipity.gather_mnemosyne_memories(self.profile_home, limit=5)
+        with patch.object(signals.urllib.request, "urlopen", return_value=_FakeResponse({"items": []})):
+            results = signals.gather_mnemosyne_memories(self.profile_home, limit=5)
         self.assertEqual(results, [])
 
     def test_sqlite_fallback_keeps_global_scope_and_skips_crowding_and_checks_working_memory(self):
@@ -273,8 +273,8 @@ class TestMnemosyneGathering(unittest.TestCase):
         db.commit()
         db.close()
 
-        with patch.object(serendipity.urllib.request, "urlopen", side_effect=urllib.error.URLError("down")):
-            results = serendipity.gather_mnemosyne_memories(self.profile_home, limit=10)
+        with patch.object(signals.urllib.request, "urlopen", side_effect=urllib.error.URLError("down")):
+            results = signals.gather_mnemosyne_memories(self.profile_home, limit=10)
 
         keys = [r["signal_key"] for r in results]
         self.assertEqual(keys, ["mnemosyne:wm-hawaii", "mnemosyne:ep-global", "mnemosyne:wm-unknown"])
@@ -296,8 +296,8 @@ class TestMnemosyneGathering(unittest.TestCase):
         db.commit()
         db.close()
 
-        with patch.object(serendipity.urllib.request, "urlopen", side_effect=OSError("refused")):
-            results = serendipity.gather_mnemosyne_memories(self.profile_home, limit=5)
+        with patch.object(signals.urllib.request, "urlopen", side_effect=OSError("refused")):
+            results = signals.gather_mnemosyne_memories(self.profile_home, limit=5)
 
         self.assertEqual([r["signal_key"] for r in results], ["mnemosyne:wm-ok"])
 
@@ -319,8 +319,8 @@ class TestMnemosyneGathering(unittest.TestCase):
         db.commit()
         db.close()
 
-        with patch.object(serendipity.urllib.request, "urlopen", side_effect=OSError("refused")):
-            results = serendipity.gather_mnemosyne_memories(self.profile_home, limit=5)
+        with patch.object(signals.urllib.request, "urlopen", side_effect=OSError("refused")):
+            results = signals.gather_mnemosyne_memories(self.profile_home, limit=5)
 
         self.assertEqual([r["signal_key"] for r in results], ["mnemosyne:leg-own", "mnemosyne:leg-unk"])
 
@@ -348,9 +348,9 @@ class TestMnemosyneGathering(unittest.TestCase):
         db.commit()
         db.close()
 
-        with patch.object(serendipity.urllib.request, "urlopen", side_effect=OSError("refused")):
-            work_res = serendipity.gather_mnemosyne_memories(work_main, limit=10)
-            root_res = serendipity.gather_mnemosyne_memories(self.tmp, limit=10)
+        with patch.object(signals.urllib.request, "urlopen", side_effect=OSError("refused")):
+            work_res = signals.gather_mnemosyne_memories(work_main, limit=10)
+            root_res = signals.gather_mnemosyne_memories(self.tmp, limit=10)
 
         self.assertEqual(
             [r["signal_key"] for r in work_res],

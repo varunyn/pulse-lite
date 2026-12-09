@@ -2,10 +2,10 @@
 
 Covers:
 - Cooldown-blocked topics cannot starve older eligible or due candidates out of
-  `scanner.build_digest` / `scanner.recent_distinct_items`.
+  `engine.compose` / `topics.OpenItemSelector`.
 - Newer ineligible (cooldown-blocked or snoozed) same-topic rows cannot hide
-  older eligible/due rows on the same topic, both via `recent_distinct_items`
-  and direct `serendipity.choose_and_compose`.
+  older eligible/due rows on the same topic, both via `OpenItemSelector`
+  and direct `gate.choose_and_compose`.
 - Real calendar due-today/overdue dates override cooldown while future and
   malformed due strings do not.
 - Unicode case/whitespace and symbol topics stay consistent across cooldown
@@ -23,6 +23,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import types
 import unittest
 from datetime import datetime
@@ -48,12 +49,29 @@ def _load_package():
 
 
 _load_package()
-scanner = importlib.import_module(f"{PKG_NAME}.scanner")
-serendipity = importlib.import_module(f"{PKG_NAME}.serendipity")
+clock = importlib.import_module(f"{PKG_NAME}.core.clock")
+config = importlib.import_module(f"{PKG_NAME}.core.config")
+engine = importlib.import_module(f"{PKG_NAME}.core.engine")
+gate = importlib.import_module(f"{PKG_NAME}.core.gate")
+items = importlib.import_module(f"{PKG_NAME}.core.items")
+signals = importlib.import_module(f"{PKG_NAME}.core.signals")
+store = importlib.import_module(f"{PKG_NAME}.core.store")
+topics = importlib.import_module(f"{PKG_NAME}.core.topics")
 
 CHICAGO = ZoneInfo("America/Chicago")
 NOW_DT = datetime(2026, 12, 7, 10, 0, tzinfo=CHICAGO)
 DAY = "2026-12-07"
+
+
+def recent_distinct_items(limit):
+    """The bounded, deduplicated open-item pool the gate sees."""
+    with store.opened() as conn:
+        return list(topics.OpenItemSelector(conn, clock.now()).select(
+            items.iter_items("open"), limit))
+
+
+def compose(**settings_kw):
+    return engine.compose(config.Settings(**settings_kw), limit=8)
 
 
 class _FakeAux:
@@ -94,20 +112,23 @@ class TestCandidatePoolStarvation(unittest.TestCase):
         self._prev_home = os.environ.get("HERMES_HOME")
         self._prev_aux = sys.modules.get("agent.auxiliary_client")
         self._prev_gatherers = (
-            serendipity.gather_mnemosyne_memories,
-            serendipity.gather_past_session_topics,
-            serendipity.gather_vault_signals,
+            signals.gather_mnemosyne_memories,
+            signals.gather_past_session_topics,
+            signals.gather_vault_signals,
+            signals.gather_local_signals,
         )
         self.tmp = tempfile.mkdtemp(prefix="pulse-starvation-test-")
         os.environ["HERMES_HOME"] = self.tmp
-        serendipity.gather_mnemosyne_memories = lambda *a, **k: []
-        serendipity.gather_past_session_topics = lambda *a, **k: []
-        serendipity.gather_vault_signals = lambda *a, **k: []
+        signals.gather_mnemosyne_memories = lambda *a, **k: []
+        signals.gather_past_session_topics = lambda *a, **k: []
+        signals.gather_vault_signals = lambda *a, **k: []
+        signals.gather_local_signals = lambda *a, **k: []
 
     def tearDown(self):
-        (serendipity.gather_mnemosyne_memories,
-         serendipity.gather_past_session_topics,
-         serendipity.gather_vault_signals) = self._prev_gatherers
+        (signals.gather_mnemosyne_memories,
+         signals.gather_past_session_topics,
+         signals.gather_vault_signals,
+         signals.gather_local_signals) = self._prev_gatherers
         if self._prev_aux is None:
             sys.modules.pop("agent.auxiliary_client", None)
         else:
@@ -120,14 +141,14 @@ class TestCandidatePoolStarvation(unittest.TestCase):
 
     def _insert_item(self, *, topic, status="open", last_nudged_at=None,
                      kind="commitment", due=None, text="text", snooze_until=0):
-        conn = scanner.connect()
+        conn = store.connect()
         try:
             cur = conn.execute(
                 "INSERT INTO items(kind, topic, text, evidence, due, explicit,"
                 " session_id, created_at, status, last_nudged_at, snooze_until)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (kind, topic, text, "evidence", due, 1, "s1",
-                 scanner.time.time(), status, last_nudged_at, snooze_until),
+                 time.time(), status, last_nudged_at, snooze_until),
             )
             conn.commit()
             return cur.lastrowid
@@ -135,7 +156,7 @@ class TestCandidatePoolStarvation(unittest.TestCase):
             conn.close()
 
     def test_eight_nudged_topics_do_not_starve_older_due_candidate(self):
-        now = scanner.time.time()
+        now = time.time()
         # Oldest item: topic was nudged too, but this row is genuinely due today.
         due_id = self._insert_item(
             topic="tax filing", due=DAY, text="File quarterly taxes today",
@@ -154,8 +175,8 @@ class TestCandidatePoolStarvation(unittest.TestCase):
             "reason": "due today", "message": "Friendly reminder on your taxes today.",
         })
         fake.install()
-        with patch.object(scanner, "_chicago_now", return_value=NOW_DT):
-            digest = scanner.build_digest(limit=8, serendipity_enabled=False)
+        with patch.object(clock, "now", return_value=NOW_DT):
+            digest = compose(serendipity_enabled=False)
 
         self.assertEqual(digest["status"], "ok")
         self.assertEqual(digest["item_ids"], [due_id])
@@ -163,7 +184,7 @@ class TestCandidatePoolStarvation(unittest.TestCase):
         self.assertEqual(topics, ["tax filing"])
 
     def test_cooldown_topics_across_pages_do_not_starve_older_eligible_topic(self):
-        now = scanner.time.time()
+        now = time.time()
         older_id = self._insert_item(topic="home studio", text="Hang acoustic panels")
         # 70 rows across 10 recently nudged topics (>1 64-row keyset page).
         for idx in range(10):
@@ -173,21 +194,21 @@ class TestCandidatePoolStarvation(unittest.TestCase):
         for idx in range(70):
             self._insert_item(topic=f"recent theme {idx % 10}", due="2026-12-09")
 
-        with patch.object(scanner, "_chicago_now", return_value=NOW_DT):
-            distinct = scanner.recent_distinct_items(limit=8)
+        with patch.object(clock, "now", return_value=NOW_DT):
+            distinct = recent_distinct_items(limit=8)
             fake = _FakeAux({
                 "send": True, "score": 8, "chosen_index": 0,
                 "reason": "eligible", "message": "Did those acoustic panels go up?",
             })
             fake.install()
-            digest = scanner.build_digest(limit=8, serendipity_enabled=False)
+            digest = compose(serendipity_enabled=False)
 
         self.assertEqual([item["id"] for item in distinct], [older_id])
         self.assertEqual(digest["status"], "ok")
         self.assertEqual(digest["item_ids"], [older_id])
 
     def test_newer_ineligible_same_topic_does_not_hide_older_due_row(self):
-        now = scanner.time.time()
+        now = time.time()
         self._insert_item(
             topic="hawaii trip", status="delivered", last_nudged_at=now,
         )
@@ -205,14 +226,14 @@ class TestCandidatePoolStarvation(unittest.TestCase):
             topic="hawaii trip", due=None,
         )
 
-        with patch.object(scanner, "_chicago_now", return_value=NOW_DT):
-            distinct = scanner.recent_distinct_items(limit=8)
+        with patch.object(clock, "now", return_value=NOW_DT):
+            distinct = recent_distinct_items(limit=8)
             fake = _FakeAux({
                 "send": True, "score": 8, "chosen_index": 0,
                 "reason": "due today", "message": "Did you confirm the airport shuttle?",
             })
             fake.install()
-            digest = scanner.build_digest(limit=8, serendipity_enabled=False)
+            digest = compose(serendipity_enabled=False)
 
         self.assertEqual([item["id"] for item in distinct], [due_id])
         self.assertEqual(digest["item_ids"], [due_id])
@@ -223,9 +244,9 @@ class TestCandidatePoolStarvation(unittest.TestCase):
             "reason": "due today", "message": "Shuttle check-in.",
         })
         fake2.install()
-        conn = scanner.connect()
+        conn = store.connect()
         try:
-            direct = serendipity.choose_and_compose(
+            direct = gate.choose_and_compose(
                 conn,
                 Path(self.tmp),
                 [
@@ -246,15 +267,15 @@ class TestCandidatePoolStarvation(unittest.TestCase):
         older_id = self._insert_item(topic="road trip", due=DAY, text="older")
         newer_id = self._insert_item(topic="road trip", due=None, text="newer")
 
-        with patch.object(scanner, "_chicago_now", return_value=NOW_DT):
-            distinct = scanner.recent_distinct_items(limit=8)
+        with patch.object(clock, "now", return_value=NOW_DT):
+            distinct = recent_distinct_items(limit=8)
         self.assertEqual([item["id"] for item in distinct], [newer_id])
         self.assertNotIn(older_id, [item["id"] for item in distinct])
 
     def test_real_due_today_and_overdue_override_cooldown_while_invalid_and_future_do_not(self):
-        now = scanner.time.time()
+        now = time.time()
         self._insert_item(topic="taxes", status="delivered", last_nudged_at=now)
-        conn = scanner.connect()
+        conn = store.connect()
         try:
             selector_items = [
                 ("2026-12-07", True),
@@ -275,7 +296,7 @@ class TestCandidatePoolStarvation(unittest.TestCase):
             ]
             for idx, (due_val, expected) in enumerate(selector_items, 1):
                 with self.subTest(due=due_val):
-                    selector = serendipity.OpenItemSelector(conn, NOW_DT, now=now)
+                    selector = topics.OpenItemSelector(conn, NOW_DT, now=now)
                     self.assertEqual(
                         selector.is_eligible(_make_item(idx, "taxes", due=due_val)),
                         expected,
@@ -284,7 +305,7 @@ class TestCandidatePoolStarvation(unittest.TestCase):
             conn.close()
 
     def test_unicode_case_whitespace_and_symbol_topics_consistent(self):
-        now = scanner.time.time()
+        now = time.time()
         # Non-ASCII cased topic with NBSP nudged -> must cool down Unicode variants.
         self._insert_item(topic="\xa0Übung\xa0", status="delivered", last_nudged_at=now)
         self._insert_item(topic="C++", status="delivered", last_nudged_at=now)
@@ -303,8 +324,8 @@ class TestCandidatePoolStarvation(unittest.TestCase):
         drop_id = self._insert_item(topic="💧")
         kyoto_id = self._insert_item(topic="京都 hotel")
 
-        with patch.object(scanner, "_chicago_now", return_value=NOW_DT):
-            distinct = scanner.recent_distinct_items(limit=8)
+        with patch.object(clock, "now", return_value=NOW_DT):
+            distinct = recent_distinct_items(limit=8)
 
         self.assertEqual(
             [item["id"] for item in distinct],
@@ -312,7 +333,7 @@ class TestCandidatePoolStarvation(unittest.TestCase):
         )
 
     def test_keyset_paging_skips_cooled_page_without_shifting_on_writes(self):
-        now = scanner.time.time()
+        now = time.time()
         eligible_id = self._insert_item(topic="eligible older topic")
         boundary_id = self._insert_item(topic="")  # older page boundary empty topic
         for idx in range(8):
@@ -323,7 +344,7 @@ class TestCandidatePoolStarvation(unittest.TestCase):
         for idx in range(64):
             self._insert_item(topic=f"cooled page topic {idx % 8}")
 
-        real_recent_items = scanner.recent_items
+        real_recent_items = items.recent_items
         calls = {"count": 0}
 
         def inserting_recent_items(*args, **kwargs):
@@ -333,15 +354,15 @@ class TestCandidatePoolStarvation(unittest.TestCase):
                 self._insert_item(topic="cooled page topic 0")
             return rows
 
-        with patch.object(scanner, "_chicago_now", return_value=NOW_DT), \
-             patch.object(scanner, "recent_items", side_effect=inserting_recent_items):
-            distinct = scanner.recent_distinct_items(limit=8)
+        with patch.object(clock, "now", return_value=NOW_DT), \
+             patch.object(items, "recent_items", side_effect=inserting_recent_items):
+            distinct = recent_distinct_items(limit=8)
 
         self.assertGreaterEqual(calls["count"], 2)
         self.assertEqual([item["id"] for item in distinct], [boundary_id, eligible_id])
 
     def test_jev_caller_receives_older_due_candidate_past_cooldown(self):
-        now = scanner.time.time()
+        now = time.time()
         due_id = self._insert_item(
             topic="tax filing", due=DAY, text="Send quarterly payment",
         )
@@ -353,10 +374,6 @@ class TestCandidatePoolStarvation(unittest.TestCase):
             self._insert_item(topic=topic, status="delivered", last_nudged_at=now)
             self._insert_item(topic=topic)
 
-        (Path(self.tmp) / "config.yaml").write_text(
-            "plugins:\n  entries:\n    pulse-lite:\n      settings:\n        jev_gate_enabled: true\n",
-            encoding="utf-8",
-        )
         seen_states = []
 
         def fake_decide(state, _policy):
@@ -371,9 +388,10 @@ class TestCandidatePoolStarvation(unittest.TestCase):
 
         fake_writer = _FakeAux("Did you get that quarterly tax payment sent off today?")
         fake_writer.install()
-        with patch.object(scanner, "_chicago_now", return_value=NOW_DT), \
-             patch.object(serendipity, "_jev_decider", return_value=fake_decide):
-            digest = scanner.build_digest(limit=8, serendipity_enabled=False)
+        with patch.object(clock, "now", return_value=NOW_DT), \
+             patch.object(gate, "jev_decider", return_value=fake_decide):
+            # JEV is selected by the jev_gate_enabled setting (no config.yaml read).
+            digest = compose(serendipity_enabled=False, jev_gate_enabled=True)
 
         self.assertEqual(digest["status"], "ok")
         self.assertEqual(digest["item_ids"], [due_id])
@@ -385,7 +403,7 @@ class TestCandidatePoolStarvation(unittest.TestCase):
         self.assertEqual(seen_states[0]["candidates"][0]["due"], DAY)
 
     def test_serendipity_signals_still_run_when_all_open_items_cooled_down(self):
-        now = scanner.time.time()
+        now = time.time()
         self._insert_item(topic="hawaii trip", status="delivered", last_nudged_at=now)
         self._insert_item(topic="hawaii trip")
 
@@ -394,9 +412,9 @@ class TestCandidatePoolStarvation(unittest.TestCase):
             "reason": "dormant memory", "message": "Still thinking about analog synths?",
         })
         fake.install()
-        with patch.object(scanner, "_chicago_now", return_value=NOW_DT), \
+        with patch.object(clock, "now", return_value=NOW_DT), \
              patch.object(
-                 serendipity,
+                 signals,
                  "gather_mnemosyne_memories",
                  return_value=[{
                      "signal_key": "mem:42",
@@ -404,7 +422,7 @@ class TestCandidatePoolStarvation(unittest.TestCase):
                      "text": "User was curious about analog synths.",
                  }],
              ):
-            digest = scanner.build_digest(limit=8, serendipity_enabled=True)
+            digest = compose(serendipity_enabled=True)
 
         self.assertEqual(digest["status"], "ok")
         self.assertEqual(digest["signal_key"], "mem:42")

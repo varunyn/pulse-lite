@@ -33,52 +33,51 @@ def _load_package():
 
 
 pkg = _load_package()
-scanner = importlib.import_module(f"{PKG_NAME}.scanner")
-serendipity = importlib.import_module(f"{PKG_NAME}.serendipity")
+clock = importlib.import_module(f"{PKG_NAME}.core.clock")
+config = importlib.import_module(f"{PKG_NAME}.core.config")
+engine = importlib.import_module(f"{PKG_NAME}.core.engine")
+extraction = importlib.import_module(f"{PKG_NAME}.core.extraction")
+host = importlib.import_module(f"{PKG_NAME}.core.host")
+items = importlib.import_module(f"{PKG_NAME}.core.items")
+paths = importlib.import_module(f"{PKG_NAME}.core.paths")
+runtime = importlib.import_module(f"{PKG_NAME}.core.runtime")
+signals = importlib.import_module(f"{PKG_NAME}.core.signals")
+store = importlib.import_module(f"{PKG_NAME}.core.store")
+transcripts = importlib.import_module(f"{PKG_NAME}.core.transcripts")
 NOW_DT = datetime(2026, 12, 8, 12, 0, tzinfo=ZoneInfo("America/Chicago"))
+
+
+def run_tick(*, inject=None, push_send=None, scan_limit=3, **settings_kw):
+    return engine.tick(config.Settings(**settings_kw), inject=inject,
+                       push_send=push_send, scan_limit=scan_limit)
 
 
 class TestDeliveryAndExclusionRegressions(unittest.TestCase):
     def setUp(self):
-        self._prev_home = os.environ.get("HERMES_HOME")
-        self._prev_ctx = pkg._CTX
-        self._prev_verify = pkg.ROUTE_VERIFY_SECONDS
-        self._prev_export = scanner.export_messages
-        self._prev_build = scanner.build_digest
-        self._prev_now = scanner._chicago_now
-        self._prev_gatherers = (
-            serendipity.gather_mnemosyne_memories,
-            serendipity.gather_past_session_topics,
-            serendipity.gather_vault_signals,
-        )
         tmp = tempfile.TemporaryDirectory(prefix="pulse-lite-delivery-test-")
         self.addCleanup(tmp.cleanup)
         self.tmp = tmp.name
-        os.environ["HERMES_HOME"] = self.tmp
-        pkg.ROUTE_VERIFY_SECONDS = 0.15
-        serendipity.gather_mnemosyne_memories = lambda *a, **k: []
-        serendipity.gather_past_session_topics = lambda *a, **k: []
-        serendipity.gather_vault_signals = lambda *a, **k: []
+        for patcher in (
+            patch.dict(os.environ, {"HERMES_HOME": self.tmp}),
+            patch.object(runtime, "CTX", None),
+            patch.object(host, "ROUTE_VERIFY_SECONDS", 0.15),
+            patch.object(host, "ROUTE_POLL_SECONDS", 0.02),
+            patch.object(signals, "gather_mnemosyne_memories", lambda *a, **k: []),
+            patch.object(signals, "gather_past_session_topics", lambda *a, **k: []),
+            patch.object(signals, "gather_vault_signals", lambda *a, **k: []),
+            patch.object(signals, "gather_local_signals", lambda *a, **k: []),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.session_key = "agent:daily:local:dm:s1"
         self.session_id = "s1"
         self._init_full_state_db()
-        scanner.set_home(self.session_key)
+        items.set_home(self.session_key)
 
-    def tearDown(self):
-        pkg._CTX = self._prev_ctx
-        pkg.ROUTE_VERIFY_SECONDS = self._prev_verify
-        scanner.export_messages = self._prev_export
-        scanner.build_digest = self._prev_build
-        scanner._chicago_now = self._prev_now
-        (
-            serendipity.gather_mnemosyne_memories,
-            serendipity.gather_past_session_topics,
-            serendipity.gather_vault_signals,
-        ) = self._prev_gatherers
-        if self._prev_home is None:
-            os.environ.pop("HERMES_HOME", None)
-        else:
-            os.environ["HERMES_HOME"] = self._prev_home
+    def _patch(self, target, name, value):
+        patcher = patch.object(target, name, value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _state_db_path(self) -> Path:
         return Path(self.tmp) / "state.db"
@@ -150,20 +149,20 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
             message_uid="uid-old",
         )
         captured_payloads = []
-        pkg._CTX = types.SimpleNamespace(
+        runtime.CTX = types.SimpleNamespace(
             inject_message=lambda payload, session_key="": captured_payloads.append((payload, session_key)) or True
         )
-        scanner._chicago_now = lambda: NOW_DT
-        scanner.build_digest = lambda **_kw: {
+        self._patch(clock, "now", lambda: NOW_DT)
+        self._patch(engine, "compose", lambda *_a, **_kw: {
             "status": "ok",
             "count": 1,
             "text": nudge,
             "item_ids": [],
             "score": 9,
-        }
+        })
         pushed = []
-        result = scanner.tick(
-            inject=pkg._make_injector(),
+        result = run_tick(
+            inject=runtime.injector(),
             allow_bot_chat_fallback=False,
             spontaneous_jitter=False,
             push_send=lambda text: pushed.append(text) or True,
@@ -187,9 +186,9 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
             )
             return True
 
-        pkg._CTX = types.SimpleNamespace(inject_message=inject_different_suffix)
-        outcome = pkg._make_injector()(nudge)
-        self.assertIs(outcome, scanner.InjectionOutcome.UNAVAILABLE)
+        runtime.CTX = types.SimpleNamespace(inject_message=inject_different_suffix)
+        outcome = runtime.injector()(nudge)
+        self.assertIs(outcome, host.InjectionOutcome.UNAVAILABLE)
 
     def test_concurrent_human_message_with_same_text_is_not_mistaken_for_plugin_delivery(self):
         nudge = "Checking on the dentist appointment."
@@ -205,10 +204,10 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
             self._insert_state_message(payload, message_uid="uid-human-2")
             return True
 
-        pkg._CTX = types.SimpleNamespace(inject_message=inject_unrouted_while_human_chats)
-        outcome = pkg._make_injector()(nudge)
-        self.assertIs(outcome, scanner.InjectionOutcome.UNAVAILABLE)
-        conn = scanner.connect()
+        runtime.CTX = types.SimpleNamespace(inject_message=inject_unrouted_while_human_chats)
+        outcome = runtime.injector()(nudge)
+        self.assertIs(outcome, host.InjectionOutcome.UNAVAILABLE)
+        conn = store.connect()
         try:
             rows = conn.execute("SELECT session_id, row_id FROM injected_messages").fetchall()
             self.assertEqual(rows, [])
@@ -236,11 +235,11 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
             )
             return True
 
-        pkg._CTX = types.SimpleNamespace(inject_message=inject_with_concurrent_human)
-        outcome = pkg._make_injector()(nudge)
-        self.assertIs(outcome, scanner.InjectionOutcome.DELIVERED)
+        runtime.CTX = types.SimpleNamespace(inject_message=inject_with_concurrent_human)
+        outcome = runtime.injector()(nudge)
+        self.assertIs(outcome, host.InjectionOutcome.DELIVERED)
 
-        conn = scanner.connect()
+        conn = store.connect()
         try:
             rows = conn.execute(
                 "SELECT session_id, row_id, platform_message_id, message_uid, session_key"
@@ -258,13 +257,13 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
     def test_suppression_is_scoped_to_injected_row_and_session_never_blacklists_text(self):
         nudge = "Did you renew your passport?"
         plugin_pmid = json.dumps(["plugin", "pulse-lite", self.session_key, "nonce-1"])
-        scanner.record_injected(
-            session_id="s1",
-            row_id=10,
-            platform_message_id=plugin_pmid,
-            message_uid="uid-10",
-            session_key=self.session_key,
-        )
+        transcripts.record_injected({
+            "session_id": "s1",
+            "row_id": 10,
+            "platform_message_id": plugin_pmid,
+            "message_uid": "uid-10",
+            "session_key": self.session_key,
+        })
 
         # Same session: row 10 is the injected nudge (+ assistant reply row 11),
         # while row 12 is a later genuine user message with the exact same text!
@@ -317,6 +316,14 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
             },
         ]
 
+        state = sqlite3.connect(str(self._state_db_path()))
+        try:
+            state.executemany("INSERT OR IGNORE INTO sessions(id, session_key, source) VALUES(?, ?, 'local')",
+                              [("s1", self.session_key), ("s2", "agent:other")])
+            state.commit()
+        finally:
+            state.close()
+
         captured_prompts = []
         aux = types.ModuleType("agent.auxiliary_client")
 
@@ -326,9 +333,10 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
 
         aux.call_llm = fake_llm
         with patch.dict(sys.modules, {"agent": types.ModuleType("agent"), "agent.auxiliary_client": aux}):
-            scanner.export_messages = lambda sid: (s1_messages if sid == "s1" else s2_messages, True)
-            res_s1 = scanner.scan_session("s1")
-            res_s2 = scanner.scan_session("s2")
+            self._patch(transcripts, "export_messages",
+                        lambda sid: (s1_messages if sid == "s1" else s2_messages, True))
+            res_s1 = extraction.scan_session("s1")
+            res_s2 = extraction.scan_session("s2")
 
         self.assertEqual(res_s1["status"], "ok")
         self.assertEqual(res_s1["messages"], 2)
@@ -384,8 +392,8 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
             }
         )
         fake_proc = types.SimpleNamespace(returncode=0, stdout=export_line + "\n", stderr="")
-        with patch.object(scanner.subprocess, "run", return_value=fake_proc):
-            exported, ok = scanner.export_messages("s-export")
+        with patch.object(transcripts.subprocess, "run", return_value=fake_proc):
+            exported, ok = transcripts.export_messages("s-export")
         self.assertTrue(ok)
         self.assertEqual(exported[0]["id"], 28958)
         self.assertEqual(exported[0]["session_id"], "s-export")
@@ -395,7 +403,7 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
 
         # Even with an empty injected_messages table, durable Hermes gateway metadata
         # excludes the pulse-lite turn while keeping the later genuine human turn.
-        kept = scanner._exclude_gateway_nudges(exported, session_id="s-export")
+        kept = transcripts.exclude_injected(exported, session_id="s-export")
         self.assertEqual([m["id"] for m in kept], [28960, 28961])
 
         # Another plugin's gateway admission is not treated as pulse-lite's injection.
@@ -407,31 +415,31 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
             "platform_message_id": json.dumps(["plugin", "front-desk", self.session_key, "other"]),
             "display_kind": "internal_notification",
         }
-        kept_other = scanner._exclude_gateway_nudges([other_plugin], session_id="s-export")
+        kept_other = transcripts.exclude_injected([other_plugin], session_id="s-export")
         self.assertEqual([m["id"] for m in kept_other], [28962])
 
     def test_unreadable_state_db_defers_without_sending_a_second_copy(self):
         self._state_db_path().unlink()
-        pkg._CTX = types.SimpleNamespace(inject_message=lambda *a, **k: True)
-        scanner._chicago_now = lambda: NOW_DT
-        scanner.build_digest = lambda **_kw: {
+        runtime.CTX = types.SimpleNamespace(inject_message=lambda *a, **k: True)
+        self._patch(clock, "now", lambda: NOW_DT)
+        self._patch(engine, "compose", lambda *_a, **_kw: {
             "status": "ok", "count": 1, "text": "Nudge when state db missing", "item_ids": [],
-        }
+        })
         pushed = []
-        result = scanner.tick(inject=pkg._make_injector(), spontaneous_jitter=False,
-                              push_send=lambda text: pushed.append(text) or True)
+        result = run_tick(inject=runtime.injector(), spontaneous_jitter=False,
+                          push_send=lambda text: pushed.append(text) or True)
         self.assertEqual(result["status"], "deferred")
-        self.assertEqual(result["detail"], scanner.INJECTION_UNVERIFIED_DETAIL)
+        self.assertEqual(result["detail"], host.INJECTION_UNVERIFIED_DETAIL)
         self.assertNotIn("digest", result)
         self.assertEqual(pushed, [])
-        conn = scanner.connect()
+        conn = store.connect()
         try:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM injected_messages").fetchone()[0], 0)
         finally:
             conn.close()
 
     def test_legacy_text_blacklist_is_preserved_but_does_not_filter_user_messages(self):
-        conn = sqlite3.connect(str(scanner.db_path()))
+        conn = sqlite3.connect(str(paths.db_path()))
         try:
             conn.execute(
                 "CREATE TABLE injected_nudges(text TEXT PRIMARY KEY, injected_at REAL NOT NULL)"
@@ -444,7 +452,7 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
         finally:
             conn.close()
 
-        migrated = scanner.connect()
+        migrated = store.connect()
         try:
             tables = {
                 r[0]
@@ -457,7 +465,7 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
         finally:
             migrated.close()
 
-        kept = scanner._exclude_gateway_nudges(
+        kept = transcripts.exclude_injected(
             [
                 {"id": 1, "session_id": "s-other", "role": "user", "content": "Remember to stretch"},
                 {"id": 2, "session_id": "s-other", "role": "assistant", "content": "Good idea!"},
@@ -489,11 +497,11 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
                 c.close()
             return True
 
-        pkg._CTX = types.SimpleNamespace(inject_message=fake_tui_inject)
-        self.assertIs(pkg._make_injector()("Check your passport"), scanner.InjectionOutcome.DELIVERED)
+        runtime.CTX = types.SimpleNamespace(inject_message=fake_tui_inject)
+        self.assertIs(runtime.injector()("Check your passport"), host.InjectionOutcome.DELIVERED)
 
         # Only row 2 was injected; row 1 (earlier user message with identical text) and row 3 (later) stay!
-        kept = scanner._exclude_gateway_nudges(
+        kept = transcripts.exclude_injected(
             [
                 {"id": 1, "session_id": "s1", "role": "user", "content": "Check your passport"},
                 {"id": 2, "session_id": "s1", "role": "user", "content": "Check your passport"},
