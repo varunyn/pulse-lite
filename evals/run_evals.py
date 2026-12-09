@@ -37,27 +37,32 @@ BOILERPLATE_PATTERNS = (
 )
 
 
-def _load_plugin_module(name: str, filename: str):
-    spec = importlib.util.spec_from_file_location(name, ROOT / filename)
+def _load_plugin_core(name: str = "pulse_lite_eval") -> Any:
+    """The plugin's `core` package, loaded from this repo checkout."""
+    spec = importlib.util.spec_from_file_location(
+        name, ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
     assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    pkg = importlib.util.module_from_spec(spec)
+    sys.modules[name] = pkg
+    spec.loader.exec_module(pkg)
+    for module in ("extraction", "gate", "llm", "transcripts"):
+        importlib.import_module(f"{name}.core.{module}")
+    return pkg.core
 
 
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", text.lower()).strip()
 
 
-def _eval_extraction_case(case: Dict[str, Any], scanner: Any, call_llm: Any) -> Dict[str, Any]:
-    transcript = scanner._transcript(case["messages"], 24000)
-    prompt = scanner.PROMPT + f"\n<<<chat EVAL\n{transcript}\nchat EVAL>>>\n"
+def _eval_extraction_case(case: Dict[str, Any], core: Any, call_llm: Any) -> Dict[str, Any]:
+    messages = case["messages"]
+    transcript = core.transcripts.render(messages, core.extraction.TRANSCRIPT_CHARS)
+    prompt = core.extraction.scan_prompt(messages, transcript)
     t0 = time.time()
     resp = call_llm(task="compression", messages=[{"role": "user", "content": prompt}])
     latency_ms = int((time.time() - t0) * 1000)
-    raw = scanner._extract_text(resp)
-    items, parsed = scanner._parse_items(raw)
+    raw = core.llm.text_of(resp)
+    items, parsed = core.extraction.parse_items(raw)
 
     expect = case["expect"]
     failures: List[str] = []
@@ -106,17 +111,17 @@ def _eval_extraction_case(case: Dict[str, Any], scanner: Any, call_llm: Any) -> 
     }
 
 
-def _eval_gate_case(case: Dict[str, Any], serendipity: Any, call_llm: Any) -> Dict[str, Any]:
+def _eval_gate_case(case: Dict[str, Any], core: Any, call_llm: Any) -> Dict[str, Any]:
     prompt = (
-        serendipity.GATE_PROMPT
+        core.gate.GATE_PROMPT
         + "\nContext JSON:\n"
         + json.dumps(case["context"], ensure_ascii=False, indent=2)
     )
     t0 = time.time()
     resp = call_llm(task="compression", messages=[{"role": "user", "content": prompt}])
     latency_ms = int((time.time() - t0) * 1000)
-    raw = serendipity._extract_llm_text(resp)
-    decision = serendipity._parse_gate_reply(raw)
+    raw = core.llm.text_of(resp)
+    decision = core.gate.parse_gate_reply(raw)
 
     expect = case["expect"]
     failures: List[str] = []
@@ -211,7 +216,7 @@ def _sync_langfuse(
     return logged
 
 
-def _fingerprint(scanner: Any, serendipity: Any, suites: List[str]) -> Dict[str, Any]:
+def _fingerprint(core: Any, suites: List[str]) -> Dict[str, Any]:
     """Stamp a run with enough identity to attribute later score movement."""
     import hashlib
     import subprocess
@@ -257,8 +262,8 @@ def _fingerprint(scanner: Any, serendipity: Any, suites: List[str]) -> Dict[str,
         "plugin_version": version,
         "aux_model": model,
         "aux_task": "compression",
-        "gate_prompt_sha256_12": _h(serendipity.GATE_PROMPT),
-        "extraction_prompt_sha256_12": _h(scanner.PROMPT),
+        "gate_prompt_sha256_12": _h(core.gate.GATE_PROMPT),
+        "extraction_prompt_sha256_12": _h(core.extraction.PROMPT),
         "dataset_sha256_12": {
             s: _h((DATASETS_DIR / f"{s}.json").read_text(encoding="utf-8")) for s in suites
         },
@@ -281,8 +286,7 @@ def main() -> int:
 
     from agent.auxiliary_client import call_llm  # type: ignore
 
-    scanner = _load_plugin_module("pulse_lite_eval_scanner", "scanner.py")
-    serendipity = _load_plugin_module("pulse_lite_eval_serendipity", "serendipity.py")
+    core = _load_plugin_core()
 
     lf = None
     if not args.no_langfuse:
@@ -294,7 +298,7 @@ def main() -> int:
 
     trials = max(1, args.trials)
     suites = ["extraction", "gate"] if args.suite == "all" else [args.suite]
-    fingerprint = _fingerprint(scanner, serendipity, suites)
+    fingerprint = _fingerprint(core, suites)
     print(f"Fingerprint: git={fingerprint['git_sha']} plugin={fingerprint['plugin_version']} "
           f"aux_model={fingerprint['aux_model']} gate_prompt={fingerprint['gate_prompt_sha256_12']}")
 
@@ -309,9 +313,9 @@ def main() -> int:
             case_results: List[Dict[str, Any]] = []
             for trial in range(1, trials + 1):
                 if suite == "extraction":
-                    res = _eval_extraction_case(case, scanner, call_llm)
+                    res = _eval_extraction_case(case, core, call_llm)
                 else:
-                    res = _eval_gate_case(case, serendipity, call_llm)
+                    res = _eval_gate_case(case, core, call_llm)
                 res["trial"] = trial
                 case_results.append(res)
                 suite_results.append(res)

@@ -1,0 +1,1305 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pulse-lite dashboard</title>
+<style>
+  :root {
+    --bg: #0e1319; --panel: #161e28; --panel2: #1b2532;
+    --ink: #e8eef4; --muted: #9db2c6; --line: #2a3646; --line-soft: #1f2a39;
+    --accent: #2dd4bf; --accent-ink: #04211d; --accent-soft: rgba(45, 212, 191, .35);
+    --amber: #fbbf24; --red: #f87171; --violet: #a78bfa; --blue: #60a5fa;
+    --green: #4ade80; --slate: #64748b;
+    --warn-bg: rgba(251, 191, 36, .08); --bad-bg: rgba(248, 113, 113, .08); --info-bg: rgba(96, 165, 250, .08);
+    color-scheme: dark;
+  }
+  :root[data-theme="light"] {
+    --bg: #f5f7fa; --panel: #ffffff; --panel2: #eef2f6;
+    --ink: #111a24; --muted: #526072; --line: #d4dce5; --line-soft: #e5eaf0;
+    --accent: #0d8a7f; --accent-ink: #ffffff; --accent-soft: rgba(13, 138, 127, .35);
+    --amber: #b45309; --red: #c62828; --violet: #6d28d9; --blue: #1d4ed8;
+    --green: #15803d; --slate: #94a3b8;
+    --warn-bg: rgba(180, 83, 9, .07); --bad-bg: rgba(198, 40, 40, .06); --info-bg: rgba(29, 78, 216, .06);
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg: #f5f7fa; --panel: #ffffff; --panel2: #eef2f6;
+      --ink: #111a24; --muted: #526072; --line: #d4dce5; --line-soft: #e5eaf0;
+      --accent: #0d8a7f; --accent-ink: #ffffff; --accent-soft: rgba(13, 138, 127, .35);
+      --amber: #b45309; --red: #c62828; --violet: #6d28d9; --blue: #1d4ed8;
+      --green: #15803d; --slate: #94a3b8;
+      --warn-bg: rgba(180, 83, 9, .07); --bad-bg: rgba(198, 40, 40, .06); --info-bg: rgba(29, 78, 216, .06);
+      color-scheme: light;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  ::selection { background: var(--accent); color: var(--accent-ink); }
+  a { color: var(--accent); }
+  header { display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; align-items: baseline;
+    padding: 1.1rem 1.5rem .6rem; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 1.35rem; margin: 0; letter-spacing: -.01em; }
+  header .sub { color: var(--muted); font-size: .85rem; }
+  .spacer { flex: 1; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .seg button { background: var(--panel); color: var(--muted); border: 0; padding: .35rem .8rem;
+    font: inherit; font-size: .85rem; cursor: pointer; }
+  .seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  .btn { background: var(--panel); color: var(--muted); border: 1px solid var(--line); border-radius: 8px;
+    padding: .35rem .8rem; font: inherit; font-size: .85rem; cursor: pointer; }
+  .btn:hover { color: var(--ink); border-color: var(--accent); }
+  .btn.spinning { opacity: .6; cursor: progress; }
+  .live { display: inline-flex; align-items: center; gap: .35rem; }
+  .live .dot { animation: none; }
+  .live.stale .dot { background: var(--amber); }
+  .live.down .dot { background: var(--red); }
+  .seg button:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  main { padding: 1rem 1.5rem 3rem; max-width: 1240px; margin: 0 auto; }
+  section.profile { margin-bottom: 2.2rem; }
+  section.profile > h2 { font-size: 1.15rem; margin: .8rem 0 .25rem; display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+  section.profile > h2 .path { color: var(--muted); font-weight: 400; font-size: .78rem; }
+  .profile-bar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .3rem 0 .8rem; }
+  .profile-btn { display: inline-flex; align-items: center; gap: .45rem; background: var(--panel);
+    color: var(--muted); border: 1px solid var(--line); border-radius: 10px;
+    padding: .38rem .8rem; font: inherit; font-size: .88rem; cursor: pointer; }
+  .profile-btn:hover { border-color: var(--accent); color: var(--ink); }
+  .profile-btn[aria-selected="true"] { background: var(--panel2); color: var(--ink);
+    border-color: var(--accent); font-weight: 600; }
+  .dot { width: .5rem; height: .5rem; border-radius: 999px; display: inline-block; background: var(--muted); }
+  .dot.ok { background: var(--green); } .dot.info { background: var(--blue); }
+  .dot.warn { background: var(--amber); } .dot.bad { background: var(--red); }
+  .pill-count { font-size: .74rem; color: var(--muted); background: var(--bg);
+    border: 1px solid var(--line); border-radius: 999px; padding: 0 .42rem; font-variant-numeric: tabular-nums; }
+  .tabs { display: flex; flex-wrap: wrap; gap: .35rem; border-bottom: 1px solid var(--line);
+    margin: .75rem 0 1rem; }
+  .tab { display: inline-flex; align-items: center; gap: .42rem; background: transparent;
+    color: var(--muted); border: 0; border-bottom: 2px solid transparent;
+    padding: .5rem .85rem; margin-bottom: -1px; font: inherit; font-size: .92rem; cursor: pointer; }
+  .tab:hover { color: var(--ink); }
+  .tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+  .tab .badge { font-size: .75rem; color: var(--muted); background: var(--panel2);
+    border: 1px solid var(--line); border-radius: 999px; padding: .02rem .45rem;
+    font-variant-numeric: tabular-nums; }
+  .tab[aria-selected="true"] .badge { color: var(--accent); border-color: var(--accent-soft); }
+  .filterbar { display: flex; flex-direction: column; gap: .6rem; background: var(--panel2);
+    border: 1px solid var(--line); border-radius: 10px; padding: .7rem .85rem; margin-bottom: .95rem; }
+  .filter-row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+  .search-input { flex: 1 1 14rem; min-width: 11rem; background: var(--bg);
+    border: 1px solid var(--line); border-radius: 8px; color: var(--ink);
+    padding: .35rem .65rem; font: inherit; font-size: .85rem; }
+  .search-input::placeholder { color: var(--muted); }
+  .search-input:focus-visible, .filter-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .filter-select { background: var(--bg); color: var(--ink); border: 1px solid var(--line);
+    border-radius: 8px; padding: .35rem .55rem; font: inherit; font-size: .83rem; cursor: pointer; max-width: 16rem; }
+  .pills { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; }
+  .pill { background: var(--bg); color: var(--muted); border: 1px solid var(--line);
+    border-radius: 999px; padding: .16rem .6rem; font: inherit; font-size: .78rem; cursor: pointer;
+    display: inline-flex; align-items: center; gap: .3rem; }
+  .pill:hover { border-color: var(--accent); color: var(--ink); }
+  .pill[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  .filter-meta { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; justify-content: space-between;
+    font-size: .8rem; color: var(--muted); }
+  .link-btn { background: transparent; border: 0; color: var(--accent); font: inherit;
+    font-size: .8rem; cursor: pointer; padding: 0; text-decoration: underline; }
+  .quick-links { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; margin: -.4rem 0 1rem; }
+  .facts { display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; color: var(--muted);
+    font-size: .85rem; margin-bottom: .8rem; }
+  .facts b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    padding: .9rem 1rem; }
+  .panel h3 { margin: 0 0 .6rem; font-size: .92rem; }
+  .panel.full { grid-column: 1 / -1; }
+  .intro { padding: .7rem 1.5rem 0; margin: 0 auto; max-width: 1240px; color: var(--muted); font-size: .95rem; }
+  .intro b { color: var(--ink); }
+  .summary { font-size: 1.02rem; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; padding: .8rem 1rem; margin: .4rem 0 1rem; max-width: 78ch; }
+  .stats { display: grid; gap: .6rem 1.2rem; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    margin-bottom: 1rem; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: .55rem .8rem; }
+  .stat .k { display: block; color: var(--muted); font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
+  .stat .v { display: block; font-weight: 600; font-size: 1rem; }
+  .itemgroup { border-top: 1px solid var(--line); padding: .7rem 0 .3rem; }
+  .itemgroup:first-of-type { border-top: 0; padding-top: 0; }
+  .itemgroup h4 { margin: .2rem 0 .5rem; font-size: 1rem; display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+  .itemrow { padding: .45rem 0 .55rem; border-bottom: 1px dashed var(--line-soft); }
+  .itemrow:last-child { border-bottom: 0; }
+  .itemrow.dim { opacity: .62; }
+  .itemstatus .chip { margin-right: .35rem; }
+  .what { display: block; font-style: italic; margin-top: .2rem; max-width: 72ch; }
+  .fbui { display: inline-flex; gap: .45rem; align-items: center; flex-wrap: wrap; margin-top: .4rem; }
+  .fbnote { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px;
+    color: var(--ink); padding: .18rem .5rem; font: inherit; font-size: .78rem; width: 13rem; }
+  .fbnote::placeholder { color: var(--muted); }
+  .itemtext { margin: 0; max-width: 78ch; }
+  .meta { margin: .15rem 0 .3rem; color: var(--muted); font-size: .82rem; }
+  .itemacts { margin: 0; }
+  .bar-row { display: grid; grid-template-columns: 12rem 1fr 2.2rem; gap: .5rem;
+    align-items: center; font-size: .88rem; margin: .3rem 0; }
+  .bar-row .lab { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bar-row .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .track { height: .55rem; background: var(--panel2); border-radius: 4px; overflow: hidden; }
+  .fill { display: block; height: 100%; border-radius: 4px; background: var(--accent); }
+  .bar-row.below .fill { opacity: .45; }
+  .alerts { display: flex; flex-direction: column; gap: .5rem; margin: 0 0 1rem; }
+  .alert { border: 1px solid var(--line); border-left-width: 4px; border-radius: 10px;
+    padding: .6rem .85rem; background: var(--panel); font-size: .9rem; max-width: 92ch; }
+  .alert b { display: block; margin-bottom: .1rem; }
+  .alert.warn { border-left-color: var(--amber); background: var(--warn-bg); }
+  .alert.bad { border-left-color: var(--red); background: var(--bad-bg); }
+  .alert.info { border-left-color: var(--blue); background: var(--info-bg); }
+  .alert code { font-size: .82rem; background: var(--panel2); border: 1px solid var(--line);
+    border-radius: 5px; padding: 0 .3rem; }
+  .meter { margin: .15rem 0 .7rem; }
+  .meter-head { display: flex; justify-content: space-between; font-size: .85rem; margin-bottom: .25rem; }
+  .meter-head span { color: var(--muted); }
+  .meter-head b { font-variant-numeric: tabular-nums; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: .3rem .9rem; font-size: .86rem; margin: 0; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; }
+  .days { display: grid; grid-template-columns: repeat(7, 1fr); gap: .45rem; align-items: end; height: 7.5rem; }
+  .day { display: flex; flex-direction: column; align-items: stretch; justify-content: flex-end; height: 100%; gap: 2px; }
+  .day span { display: block; border-radius: 2px; }
+  .day .seg-home { background: var(--green); }
+  .day .seg-fb { background: var(--accent); opacity: .7; }
+  .day.today .seg-home, .day.today .seg-fb { outline: 1px solid var(--ink); outline-offset: 1px; }
+  .day-labels { display: grid; grid-template-columns: repeat(7, 1fr); gap: .45rem;
+    font-size: .72rem; color: var(--muted); text-align: center; margin-top: .3rem; }
+  .day-labels b { display: block; color: var(--ink); font-variant-numeric: tabular-nums; }
+  .legend { display: flex; gap: .9rem; font-size: .78rem; color: var(--muted); margin-top: .5rem; flex-wrap: wrap; }
+  .legend i { display: inline-block; width: .6rem; height: .6rem; border-radius: 2px; margin-right: .3rem; vertical-align: middle; }
+  .queue { list-style: none; margin: 0; padding: 0; font-size: .86rem; }
+  .queue li { display: flex; gap: .5rem; justify-content: space-between; align-items: baseline;
+    padding: .28rem 0; border-bottom: 1px solid var(--line-soft); }
+  .queue li:last-child { border-bottom: 0; }
+  .queue .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .queue .when { color: var(--muted); font-size: .78rem; white-space: nowrap; }
+  .clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; cursor: pointer; }
+  .clamp.open { -webkit-line-clamp: unset; display: block; }
+  kbd { font: inherit; font-size: .72rem; border: 1px solid var(--line); border-bottom-width: 2px;
+    border-radius: 4px; padding: 0 .3rem; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: .83rem; }
+  th { text-align: left; color: var(--muted); font-weight: 600; padding: .3rem .5rem .3rem 0;
+    border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td { padding: .32rem .5rem .32rem 0; border-bottom: 1px solid var(--line-soft); vertical-align: top;
+    font-variant-numeric: tabular-nums; }
+  tr:last-child td { border-bottom: 0; }
+  .chip { display: inline-block; padding: .05rem .5rem; border-radius: 999px; font-size: .75rem;
+    font-weight: 600; border: 1px solid var(--line); background: var(--panel2); white-space: nowrap; }
+  .chip.ok { color: var(--green); } .chip.push { color: var(--accent); }
+  .chip.warn { color: var(--amber); } .chip.bad { color: var(--red); }
+  .chip.mute { color: var(--muted); } .chip.info { color: var(--blue); }
+  .muted { color: var(--muted); } .small { font-size: .8rem; }
+  .empty { color: var(--muted); font-size: .85rem; padding: .4rem 0; }
+  .topics { display: flex; flex-wrap: wrap; gap: .35rem; }
+  .topic { background: var(--panel2); border: 1px solid var(--line); border-radius: 999px;
+    padding: .1rem .6rem; font-size: .8rem; }
+  .topic b { font-variant-numeric: tabular-nums; }
+  .act { background: var(--panel2); color: var(--ink); border: 1px solid var(--line);
+    border-radius: 6px; padding: .12rem .5rem; font: inherit; font-size: .75rem;
+    cursor: pointer; margin: .1rem .15rem .1rem 0; white-space: nowrap; }
+  .act:hover { border-color: var(--accent); }
+  .act:disabled { opacity: .45; cursor: wait; }
+  .act.danger:hover { border-color: var(--red); }
+  #toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: 1.2rem;
+    background: var(--panel2); border: 1px solid var(--accent); color: var(--ink);
+    border-radius: 10px; padding: .55rem 1rem; font-size: .85rem; display: none;
+    max-width: 90vw; z-index: 10; }
+  #toast.bad { border-color: var(--red); }
+  footer { color: var(--muted); font-size: .8rem; padding: 0 1.5rem 2rem; max-width: 1240px; margin: 0 auto; }
+  @media (max-width: 640px) {
+    header, main, .intro, footer { padding-left: 1rem; padding-right: 1rem; }
+    .bar-row { grid-template-columns: 8.5rem 1fr 2rem; }
+    .tab { padding: .45rem .6rem; font-size: .86rem; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>pulse-lite</h1>
+  <span class="sub live" id="updated"><span class="dot"></span><span id="updatedText">loading…</span></span>
+  <span class="spacer"></span>
+  <span class="seg" role="group" aria-label="Time window">
+    <button data-hours="24" aria-pressed="true">24h</button>
+    <button data-hours="168" aria-pressed="false">7d</button>
+    <button data-hours="720" aria-pressed="false">30d</button>
+  </span>
+  <button id="refreshBtn" class="btn" title="Reload data (r)">Refresh</button>
+  <button id="themeBtn" class="btn" title="Switch between auto, light and dark theme" aria-label="Theme">Theme: auto</button>
+</header>
+<p class="intro"><b>What pulse-lite did lately, and what it&rsquo;s keeping an eye on.</b>
+Anything that needs your attention is listed first. Press <kbd>/</kbd> to search, <kbd>r</kbd> to refresh.</p>
+<main id="main"><p class="muted">Loading profile data…</p></main>
+<div id="toast" role="status"></div>
+<footer>Buttons run the plugin&rsquo;s own actions (close, snooze, feedback) on that profile. This page refreshes every 60s while served live; data is read from each profile&rsquo;s local database.</footer>
+<script>
+"use strict";
+const EMBEDDED = window.__PULSE_DATA__ || null;
+let HOURS = 24, timer = null, LAST_DATA = null;
+const STATE = {
+  profile: null,
+  tab: "overview",
+  items: { q: "", kind: "all", state: "all", topic: "all" },
+  activity: { q: "", outcome: "all", verdict: "all", source: "all", score: "all" },
+};
+function initHash() {
+  try {
+    const h = new URLSearchParams((location.hash || "").replace(/^#/, ""));
+    const p = h.get("profile");
+    const t = h.get("tab");
+    if (p) STATE.profile = p;
+    if (t === "overview" || t === "items" || t === "activity") STATE.tab = t;
+  } catch (_) {}
+}
+function syncHash() {
+  try {
+    const h = new URLSearchParams();
+    if (STATE.profile) h.set("profile", STATE.profile);
+    if (STATE.tab && STATE.tab !== "overview") h.set("tab", STATE.tab);
+    const next = h.toString() ? "#" + h.toString() : "";
+    if (location.hash !== next) history.replaceState(null, "", next || location.pathname + location.search);
+  } catch (_) {}
+}
+initHash();
+
+const STATUS_CLASS = { delivered: "ok", pushed: "push", fallback_handoff: "info",
+  not_live: "warn", empty: "mute", quiet: "mute", capped: "warn", error: "bad",
+  deferred: "warn", no_home: "bad", no_injector: "warn", gated_silent: "mute",
+  no_ctx: "bad", permission_denied: "bad" };
+const STATUS_COLOR = { delivered: "var(--green)", pushed: "var(--accent)", fallback_handoff: "var(--blue)",
+  unverified: "var(--blue)", not_live: "var(--amber)", empty: "var(--slate)", quiet: "var(--slate)",
+  capped: "var(--amber)", error: "var(--red)", deferred: "var(--amber)", no_home: "var(--red)",
+  no_injector: "var(--amber)", gated_silent: "var(--slate)", no_ctx: "var(--red)",
+  permission_denied: "var(--red)" };
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c =>
+  ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function fmtTime(ts) { if (!ts) return "—";
+  const d = new Date(ts * 1000);
+  return d.toLocaleString(undefined, {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit"}); }
+function fmtAgo(ts) { if (!ts) return "—"; const s = Math.max(0, Date.now()/1000 - ts);
+  if (s < 90) return Math.round(s) + "s ago";
+  if (s < 5400) return Math.round(s/60) + "m ago";
+  if (s < 129600) return Math.round(s/3600) + "h ago";
+  return Math.round(s/86400) + "d ago"; }
+// Bars sorted by count, or in the given order when `keepOrder` (e.g. scores).
+// `rowClass(k)` may add a class to a row (used to dim scores under the bar).
+function bars(obj, colorOf, opts) {
+  const o = opts || {};
+  const entries = Object.entries(obj || {});
+  if (!o.keepOrder) entries.sort((a, b) => b[1] - a[1]);
+  if (!entries.length) return '<p class="empty">None recorded in this window.</p>';
+  const max = Math.max(...entries.map(e => e[1])) || 1;
+  return entries.map(([k, v]) => {
+    const c = (colorOf && colorOf(k)) || "var(--accent)";
+    const cls = o.rowClass ? o.rowClass(k) : "";
+    return `<div class="bar-row${cls ? " " + cls : ""}"><span class="lab" title="${esc(k)}">${esc(k)}</span>` +
+      `<span class="track"><span class="fill" style="width:${Math.max(2, v/max*100)}%;background:${c}"></span></span>` +
+      `<span class="num">${v}</span></div>`;
+  }).join("");
+}
+function fmtClock(ts) { return ts ? new Date(ts * 1000).toLocaleTimeString(undefined, {hour: "numeric", minute: "2-digit"}) : "—"; }
+function fmtDur(sec) {
+  sec = Math.max(0, Math.round(sec));
+  if (sec < 90) return sec + "s";
+  if (sec < 5400) return Math.round(sec / 60) + " min";
+  const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+  return h + "h" + (m ? " " + m + "m" : "");
+}
+function longText(text, cls) {
+  const t = String(text || "");
+  return t.length > 240
+    ? `<span class="${cls || ""} clamp" title="Click to expand" data-expand>${esc(t)}</span>`
+    : `<span class="${cls || ""}">${esc(t)}</span>`;
+}
+const STATUS_PLAIN = { delivered: "Posted in Hermes chat", pushed: "Sent to your phone",
+  fallback_handoff: "Chat wasn't open — handed off to fallback",
+  unverified: "Home-chat delivery unverified",
+  not_live: "Chat wasn't open — not sent", empty: "Stayed silent",
+  quiet: "Quiet hours (10pm–7am)", capped: "Daily limit reached", error: "Error",
+  deferred: "Postponed (chat not reachable)", no_home: "No home chat set",
+  no_injector: "No chat connection available", gated_silent: "Stayed silent — gate said no",
+  permission_denied: "Blocked by Hermes permissions" };
+const FB_LABEL = { worth_it: "Worth it", not_worth_it: "Not worth it",
+  good_silent: "Good call staying silent", should_have_spoken: "Should have spoken" };
+const KIND_PLAIN = { commitment: "You said you'd do this",
+  promise: "Hermes promised to follow up", watch: "Watching for a change",
+  curiosity: "You're curious about this" };
+const KIND_SHORT = { commitment: "Commitment", promise: "Promise",
+  watch: "Watch", curiosity: "Curiosity" };
+function silenceHuman(detail) {
+  const d = String(detail || "").toLowerCase();
+  if (d.includes("waiting for spontaneous")) return "Waiting for its next check-in time";
+  if (d.includes("decision gate held back")) return "Checked candidates — none worth interrupting you";
+  if (d.includes("no candidates")) return "Nothing to follow up on yet";
+  if (d.includes("already nudged") || d.includes("cap reached")) return "Daily limit already reached";
+  if (d.includes("quiet hours")) return "Quiet hours (10pm–7am)";
+  return String(detail || "(no reason recorded)");
+}
+function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+function plainSummary(p, last) {
+  if (p.error) return "There's a problem reading this profile's data: " + p.error;
+  const ev = p.events || {};
+  let s = "";
+  if (!ev.total) {
+    s = "No checks recorded in this window yet.";
+  } else if (last) {
+    const ago = fmtAgo(last.ts);
+    if (last.status === "pushed") s = "Last check " + ago + ": it sent you a nudge on your phone.";
+    else if (last.status === "delivered") s = "Last check " + ago + ": it posted a nudge in your Hermes chat.";
+    else if (last.delivery_state === "fallback_handoff") s = "Last check " + ago + ": your Hermes chat wasn't open, so it handed the nudge off to fallback.";
+    else if (last.status === "not_live") s = "Last check " + ago + ": your Hermes chat wasn't open, so nothing was sent.";
+    else if (last.status === "empty" || last.status === "gated_silent")
+      s = "Last check " + ago + ": it stayed silent — " + silenceHuman(last.detail).toLowerCase() + ".";
+    else s = "Last check " + ago + ": " + (STATUS_PLAIN[last.status] || last.status).toLowerCase() + ".";
+  }
+  const nxt = nextCheckIn(p);
+  if (nxt.text !== "—") s += " Next check-in: " + nxt.text.charAt(0).toLowerCase() + nxt.text.slice(1) + ".";
+  const open = (p.items_by_status || {}).open ?? (p.open_items || []).length;
+  const topicCount = (p.open_topics || []).length;
+  s += " It's keeping an eye on " + plural(open, "thing", "things") +
+       (topicCount ? " across " + plural(topicCount, "topic", "topics") : "") + ", and " +
+       (p.dirty_count ? plural(p.dirty_count, "chat is", "chats are") + " waiting to be read."
+                      : "no chats are waiting to be read.");
+  return s;
+}
+function homeChatState(p) {
+  const s = p.settings || {};
+  const fallback = s.allow_push_fallback ? "nudges go to your phone instead"
+    : s.allow_bot_chat_fallback ? "nudges are handed to the Bot Chat fallback"
+    : "nudges are held until it's reopened";
+  if (!p.home_set) return { cls: "bad", short: "Not set",
+    detail: "No home chat is set, so nothing can be posted. Run /pulselite home in the chat you want nudges in." };
+  const hc = p.home_chat;
+  if (!hc) return { cls: "mute", short: "Set · " + fmtAgo(p.home_set_at), detail: "" };
+  if (!hc.found) return { cls: "warn", short: "Set, but not found",
+    detail: "The home chat isn't in Hermes' session list any more; " + fallback + ". Open a chat and run /pulselite home." };
+  if (hc.ended_at) return { cls: "warn", short: "Closed " + fmtAgo(hc.ended_at),
+    detail: `“${hc.title || "Home chat"}” ended ${fmtAgo(hc.ended_at)}` +
+      (hc.end_reason ? ` (${hc.end_reason})` : "") + `; ${fallback}. Reopen it in Hermes to get nudges in the chat again.` };
+  return { cls: "ok", short: "Open", detail: `“${hc.title || "Home chat"}” is open — nudges post there.` };
+}
+function nextCheckIn(p) {
+  const t = p.today, s = p.settings || {};
+  if (!t) return { text: "—", cls: "mute" };
+  if (s.enabled === false) return { text: "Plugin disabled in config", cls: "bad" };
+  if (t.quiet_now) return { text: "Quiet hours (" + t.quiet_hours + ")", cls: "mute" };
+  if (t.cap > 0 && t.home_sent >= t.cap && t.fallback_sent >= t.cap) return { text: "Daily limit reached", cls: "warn" };
+  const j = p.jitter_today;
+  if (j && j.day === t.day) {
+    const left = j.target_ts - Date.now() / 1000;
+    if (left > 0) return { text: fmtClock(j.target_ts) + " (in " + fmtDur(left) + ")", cls: "info" };
+    return { text: "Open now — the next check can speak", cls: "ok" };
+  }
+  return { text: "Picked at the first check after " + t.send_hours.split("–")[0], cls: "mute" };
+}
+function profileAlerts(p) {
+  const out = [];
+  const s = p.settings || {};
+  if (p.error) out.push({ cls: "bad", title: "Can't read this profile's database", body: esc(p.error) });
+  if (s.enabled === false) out.push({ cls: "bad", title: "Pulse-lite is disabled for this profile",
+    body: "Set <code>plugins.entries.pulse-lite.settings.enabled: true</code> in the profile config." });
+  else if (s.scheduler_enabled === false) out.push({ cls: "info", title: "In-gateway scheduler is off",
+    body: "Checks only run when a cron job calls <code>pulselite_tick</code>." });
+  const hc = homeChatState(p);
+  if (hc.cls === "warn" || hc.cls === "bad") out.push({ cls: hc.cls, title: "Home chat: " + hc.short, body: esc(hc.detail) });
+  const errs = ((p.events || {}).recent || []).filter(e => activityOutcomeGroup(e) === "error").length;
+  if (errs) out.push({ cls: "bad", title: plural(errs, "check failed", "checks failed") + " in this window",
+    body: `<button class="link-btn" data-jump="errors">Show them in Recent activity →</button>` });
+  return out;
+}
+function profileHealth(p) {
+  const ev = p.events || {};
+  const openCount = (p.items_by_status || {}).open ?? (p.open_items || []).length;
+  const sent = ev.confirmed_sent ?? ((ev.by_status?.pushed || 0) + (ev.by_status?.delivered || 0));
+  const handoffs = ev.fallback_handoffs ?? 0;
+  let health, healthCls;
+  const alerts = profileAlerts(p);
+  if (p.error) { health = "Problem reading data"; healthCls = "bad"; }
+  else if (alerts.some(a => a.cls === "bad")) { health = "Needs attention"; healthCls = "bad"; }
+  else if (alerts.some(a => a.cls === "warn")) { health = "Needs attention"; healthCls = "warn"; }
+  else if (sent > 0) { health = "Working — sent " + sent + " in this window"; healthCls = "ok"; }
+  else if (handoffs > 0) { health = "Working — " + plural(handoffs, "fallback handoff", "fallback handoffs"); healthCls = "info"; }
+  else if (ev.total > 0) { health = "Working — staying quiet"; healthCls = "mute"; }
+  else { health = "No checks recorded yet"; healthCls = "mute"; }
+  return { health, healthCls, openCount, sent, handoffs };
+}
+function activeProfile(data) {
+  const list = (data && data.profiles) || [];
+  if (!list.length) return null;
+  const found = list.find(p => p.profile === STATE.profile);
+  if (found) return found;
+  const preferred = list.find(p => (p.events?.total || 0) > 0 || (p.open_items?.length || 0) > 0);
+  const chosen = preferred || list[0];
+  STATE.profile = chosen.profile;
+  return chosen;
+}
+
+function activityOutcomeGroup(e) {
+  const ds = e.delivery_state;
+  if (ds === "confirmed") return "sent";
+  if (ds === "fallback_handoff" || ds === "unverified") return "handoff";
+  const st = String(e.status || "");
+  if (st === "empty" || st === "gated_silent" || st === "quiet") return "silent";
+  if (st === "not_live" || st === "capped" || st === "deferred") return "not_sent";
+  if (st === "error" || st === "no_home" || st === "no_injector" || st === "no_ctx" || st === "permission_denied") return "error";
+  return "other";
+}
+function filterItems(items, f) {
+  const now = Date.now() / 1000;
+  const q = String(f.q || "").trim().toLowerCase();
+  return (items || []).filter(i => {
+    if (f.kind !== "all" && i.kind !== f.kind) return false;
+    if (f.topic !== "all" && (i.topic || "(no topic)") !== f.topic) return false;
+    const snoozed = !!(i.snooze_until && i.snooze_until > now);
+    const vote = i.feedback && i.feedback.vote;
+    if (f.state === "active" && snoozed) return false;
+    if (f.state === "snoozed" && !snoozed) return false;
+    if (f.state === "liked" && vote !== "liked") return false;
+    if (f.state === "meh" && vote !== "meh") return false;
+    if (f.state === "due" && !i.due) return false;
+    if (q) {
+      const hay = [i.text, i.topic, KIND_PLAIN[i.kind] || i.kind, i.due, "#" + i.id]
+        .filter(Boolean).join(" ").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+function filterActivity(events, f) {
+  const q = String(f.q || "").trim().toLowerCase();
+  return (events || []).filter(e => {
+    if (f.outcome !== "all" && activityOutcomeGroup(e) !== f.outcome) return false;
+    if (f.source !== "all" && String(e.source || "") !== f.source) return false;
+    if (f.verdict === "needs" && (e.feedback || !(e.eligible_verdicts || []).length)) return false;
+    else if (f.verdict === "labeled" && !e.feedback) return false;
+    else if (f.verdict !== "all" && f.verdict !== "needs" && f.verdict !== "labeled") {
+      if (!e.feedback || e.feedback.verdict !== f.verdict) return false;
+    }
+    const sc = e.score === null || e.score === undefined ? null : Number(e.score);
+    if (f.score === "scored" && sc === null) return false;
+    if (f.score === "ge7" && (sc === null || sc < 7)) return false;
+    if (f.score === "lt7" && (sc === null || sc >= 7)) return false;
+    if (q) {
+      const itemText = (e.items || []).map(i => (i.topic || "") + " " + (i.text || "")).join(" ");
+      const hay = [e.message, e.candidate, e.detail, e.reason, e.status, e.channel,
+        STATUS_PLAIN[e.status], itemText, e.feedback && e.feedback.note]
+        .filter(Boolean).join(" ").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function renderOverview(p) {
+  const ev = p.events || {};
+  const openCount = (p.items_by_status || {}).open ?? (p.open_items || []).length;
+  const last = (ev.recent || [])[0] || null;
+  const summary = plainSummary(p, last);
+  const needsVerdict = (ev.recent || []).filter(e => !e.feedback && (e.eligible_verdicts || []).length).length;
+
+  const stats = [
+    ["Checks run", (ev.total ?? 0) + " in " + (ev.window_hours ?? 24) + "h"],
+    ["Last check", last ? fmtAgo(last.ts) : "—"],
+    ["Waiting to be read", p.dirty_count ? plural(p.dirty_count, "chat", "chats") : "Nothing waiting"],
+    ["Being tracked", plural(openCount, "item", "items")],
+    ["Chats read so far", p.scans_total ?? 0],
+    ["Home chat", homeChatState(p).short],
+  ].map(([k, v]) => `<div class="stat"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join("");
+
+  const outcomes = {};
+  for (const [st, n] of Object.entries(ev.by_outcome || ev.by_status || {})) {
+    const lab = STATUS_PLAIN[st] || st;
+    outcomes[lab] = (outcomes[lab] || 0) + n;
+  }
+  const silence = {};
+  for (const [d, n] of Object.entries(ev.silence_by_cause || {})) {
+    const lab = silenceHuman(d);
+    silence[lab] = (silence[lab] || 0) + n;
+  }
+  const minScore = (p.settings || {}).min_score ?? 7;
+  const scores = {};
+  for (const [s, n] of Object.entries(ev.scores_histogram || {}).sort((a, b) => Number(b[0]) - Number(a[0])))
+    scores["Score " + s] = n;
+
+  const quickParts = [];
+  if (needsVerdict > 0) {
+    quickParts.push(`<button class="pill" data-jump="needs-verdict">${plural(needsVerdict, "check", "checks")} awaiting verdict →</button>`);
+  }
+  for (const t of (p.open_topics || []).slice(0, 6)) {
+    quickParts.push(`<button class="pill" data-jump-topic="${esc(t.topic)}">${esc(t.topic)} <span class="pill-count">${t.count}</span></button>`);
+  }
+  const quickBar = quickParts.length
+    ? `<div class="quick-links"><span class="muted small">Quick focus:</span>${quickParts.join("")}</div>`
+    : "";
+
+  const alerts = profileAlerts(p);
+  const alertsHtml = alerts.length
+    ? `<div class="alerts" role="list">` + alerts.map(a =>
+        `<div class="alert ${a.cls}" role="listitem"><b>${esc(a.title)}</b>${a.body}</div>`).join("") + `</div>`
+    : "";
+
+  return alertsHtml +
+    `<p class="summary">${esc(summary)}</p>` +
+    quickBar +
+    `<div class="stats">${stats}</div>` +
+    `<div class="grid">` +
+    renderToday(p) +
+    renderWeek(p) +
+    `<div class="panel"><h3>What happened</h3>${bars(outcomes, k => STATUS_COLOR[Object.keys(STATUS_PLAIN).find(s => STATUS_PLAIN[s] === k)] || "var(--accent)")}</div>` +
+    `<div class="panel"><h3>When it stayed quiet, why</h3>${bars(silence, () => "var(--amber)")}</div>` +
+    `<div class="panel"><h3>How sure was the gate?</h3>` +
+      (Object.keys(scores).length
+        ? bars(scores, () => "var(--violet)", { keepOrder: true,
+            rowClass: k => Number(k.replace("Score ", "")) < minScore ? "below" : "" }) +
+          `<p class="small muted">Sends need a score of ${minScore} or more; dimmed bars fell short.</p>` :
+        '<p class="empty">It hasn&rsquo;t scored anything in this window yet — scoring only happens when a check-in time arrives.</p>') +
+      `<p class="small muted">In this window it looked at ${plural(ev.candidates_total ?? 0, "possible nudge", "possible nudges")}, read ${plural(ev.scanned_total ?? 0, "chat", "chats")}, and found ${plural(ev.items_found_total ?? 0, "new thing", "new things")} to track.</p></div>` +
+    renderQueue(p) +
+    renderLifecycle(p) +
+    `</div>`;
+}
+
+function meter(label, used, cap, color) {
+  const pct = cap > 0 ? Math.min(100, used / cap * 100) : 0;
+  return `<div class="meter"><div class="meter-head"><span>${esc(label)}</span><b>${used} / ${cap}</b></div>` +
+    `<div class="track" role="meter" aria-valuemin="0" aria-valuemax="${cap}" aria-valuenow="${used}" aria-label="${esc(label)}">` +
+    `<span class="fill" style="width:${pct}%;background:${used >= cap && cap > 0 ? "var(--amber)" : color}"></span></div></div>`;
+}
+function renderToday(p) {
+  const t = p.today;
+  if (!t) return "";
+  const s = p.settings || {};
+  const nxt = nextCheckIn(p);
+  const hc = homeChatState(p);
+  const fallbackName = s.allow_push_fallback ? "Phone (push)" : s.allow_bot_chat_fallback ? "Bot Chat handoff" : "None";
+  return `<div class="panel"><h3>Today</h3>` +
+    meter("Posted in home chat", t.home_sent, t.cap, "var(--green)") +
+    meter("Sent via fallback", t.fallback_sent, t.cap, "var(--accent)") +
+    `<dl class="kv">` +
+      `<dt>Next check-in</dt><dd><span class="chip ${nxt.cls}">${esc(nxt.text)}</span></dd>` +
+      `<dt>Home chat</dt><dd><span class="chip ${hc.cls}">${esc(hc.short)}</span></dd>` +
+      `<dt>Fallback</dt><dd>${esc(fallbackName)}</dd>` +
+      `<dt>Send hours</dt><dd>${esc(t.send_hours)} · quiet ${esc(t.quiet_hours)}</dd>` +
+      `<dt>Gate</dt><dd>score ≥ ${esc(s.min_score ?? 7)}${s.jev_gate_enabled ? " · JEV" : ""}` +
+        `${s.scheduler_enabled ? " · checks every " + esc(s.scheduler_interval_minutes) + " min" : " · cron only"}</dd>` +
+    `</dl></div>`;
+}
+function renderWeek(p) {
+  const t = p.today;
+  if (!t) return "";
+  const counts = {};
+  for (const n of p.nudges_recent || []) counts[n.day] = n.count;
+  const base = new Date(t.day + "T12:00:00");
+  const days = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(base); d.setDate(base.getDate() - i);
+    const key = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+    days.push({ key, label: d.toLocaleDateString(undefined, { weekday: "short" }),
+      home: counts[key] || 0, fb: counts[key + ":fb"] || 0 });
+  }
+  const max = Math.max(1, ...days.map(d => d.home + d.fb));
+  const total = days.reduce((a, d) => a + d.home + d.fb, 0);
+  const cols = days.map(d =>
+    `<div class="day${d.key === t.day ? " today" : ""}" title="${esc(d.key)}: ${d.home} in chat, ${d.fb} via fallback">` +
+      (d.fb ? `<span class="seg-fb" style="height:${d.fb / max * 100}%"></span>` : "") +
+      (d.home ? `<span class="seg-home" style="height:${d.home / max * 100}%"></span>` : "") +
+    `</div>`).join("");
+  const labels = days.map(d => `<span><b>${d.home + d.fb}</b>${esc(d.label)}</span>`).join("");
+  return `<div class="panel"><h3>Nudges sent, last 7 days <span class="muted small">(${total})</span></h3>` +
+    (total ? `<div class="days" role="img" aria-label="Nudges per day for the last 7 days">${cols}</div>` +
+       `<div class="day-labels">${labels}</div>` +
+       `<div class="legend"><span><i style="background:var(--green)"></i>Home chat</span>` +
+       `<span><i style="background:var(--accent);opacity:.7"></i>Fallback (phone or Bot Chat)</span></div>`
+     : '<p class="empty">Nothing sent in the last 7 days.</p>') +
+    `</div>`;
+}
+function renderQueue(p) {
+  const queued = p.dirty_recent || [];
+  const scans = p.scans_recent || [];
+  const qHtml = queued.length
+    ? `<ul class="queue">` + queued.map(d =>
+        `<li><span class="t">${d.in_state_db === false
+            ? `<span class="chip warn">missing</span> <span class="muted">${esc(d.session_id.slice(0, 22))}…</span>`
+            : esc(d.title || d.session_id)}${d.attempts
+            ? ` <span class="chip warn">retry ${d.attempts}</span>` : ""}</span><span class="when">${d.attempts && d.retry_at
+            ? `next try ${fmtTime(d.retry_at)}` : `ended ${fmtAgo(d.ended_at)}`}</span></li>`).join("") +
+      `</ul>` + (p.dirty_count > queued.length ? `<p class="small muted">…and ${p.dirty_count - queued.length} more.</p>` : "")
+    : '<p class="empty">Nothing waiting — every ended chat has been read.</p>';
+  const sHtml = scans.length
+    ? `<ul class="queue">` + scans.slice(0, 5).map(r =>
+        `<li><span class="t">${r.items_found ? `<span class="chip ok">+${r.items_found}</span> ` : ""}` +
+        (r.title ? esc(r.title) : `<span class="muted">${esc(String(r.session_id).slice(0, 26))}</span>`) + `</span>` +
+        `<span class="when">${fmtAgo(r.scanned_at)}</span></li>`).join("") + `</ul>`
+    : '<p class="empty">No chats read yet.</p>';
+  return `<div class="panel"><h3>Reading queue <span class="muted small">(${p.dirty_count || 0} waiting, next in line first)</span></h3>${qHtml}` +
+    `<h3 style="margin-top:.9rem">Recently read</h3>${sHtml}</div>`;
+}
+function renderLifecycle(p) {
+  const by = p.items_by_status || {};
+  const LABEL = { open: "Open — being watched", delivered: "Nudged about", done: "Done", cancelled: "Resolved / dropped" };
+  const COLOR = { open: "var(--blue)", delivered: "var(--accent)", done: "var(--green)", cancelled: "var(--slate)" };
+  const rows = {};
+  for (const k of ["open", "delivered", "done", "cancelled"]) if (by[k]) rows[LABEL[k]] = by[k];
+  for (const [k, v] of Object.entries(by)) if (!LABEL[k]) rows[k] = v;
+  const colorOf = lab => COLOR[Object.keys(LABEL).find(k => LABEL[k] === lab)] || "var(--slate)";
+  return `<div class="panel"><h3>Everything it has tracked</h3>${bars(rows, colorOf, { keepOrder: true })}</div>`;
+}
+
+function renderItemsList(p) {
+  const allItems = p.open_items || [];
+  if (!allItems.length) {
+    return '<p class="empty">Nothing being tracked right now. New follow-ups appear here after a chat ends and is read.</p>';
+  }
+  const filtered = filterItems(allItems, STATE.items);
+  if (!filtered.length) {
+    return '<p class="empty">No tracked items match the current filters.</p>';
+  }
+  const actBtn = (profile, action, label, id, topic, days, danger) =>
+    `<button class="act${danger ? " danger" : ""}"${EMBEDDED ? " disabled" : ""} data-profile="${esc(profile)}" ` +
+    `data-action="${action}" data-id="${id}" data-topic="${esc(topic || "")}"` +
+    `${days ? ` data-days="${days}"` : ""}>${label}</button>`;
+  const groups = new Map();
+  for (const i of filtered) {
+    const t = i.topic || "(no topic)";
+    if (!groups.has(t)) groups.set(t, []);
+    groups.get(t).push(i);
+  }
+  const now = Date.now() / 1000;
+  return [...groups.entries()].map(([topic, list]) => {
+    const rows = list.map(i => {
+      const snoozed = i.snooze_until && i.snooze_until > now;
+      const fb = i.feedback && i.feedback.vote;
+      let chips = `<span class="itemstatus"></span>`;
+      if (snoozed) chips += ` <span class="chip warn">Snoozed until ${fmtTime(i.snooze_until)}</span>`;
+      if (fb === "meh") chips += ` <span class="chip bad">You marked this Meh</span>`;
+      else if (fb === "liked") chips += ` <span class="chip ok">You liked this</span>`;
+      else if (fb === "snooze" && !snoozed) chips += ` <span class="chip warn">Snoozed</span>`;
+      return `<div class="itemrow${snoozed ? " dim" : ""}"><p class="itemtext">${longText(i.text)}</p>` +
+      `<p class="meta">${esc(KIND_PLAIN[i.kind] || i.kind)} · ${fmtAgo(i.created_at)}` +
+      `${i.due ? " · Due " + esc(i.due) : ""} · #${i.id}</p>` +
+      `<p class="itemacts">${chips}${actBtn(p.profile, "done", "Done", i.id, i.topic, null, true)}` +
+      `${actBtn(p.profile, "snooze", "Snooze 3d", i.id, i.topic, 3)}` +
+      `${actBtn(p.profile, "meh", "Meh", i.id, i.topic, null)}` +
+      `${actBtn(p.profile, "liked", "Liked", i.id, i.topic, null)}</p></div>`;
+    }).join("");
+    return `<div class="itemgroup"><h4>${esc(topic)}` +
+      (list.length > 1 ? ` <span class="chip mute">×${list.length} similar</span>` : "") +
+      `</h4>${rows}</div>`;
+  }).join("");
+}
+
+function itemsFilterMeta(p) {
+  const allItems = p.open_items || [];
+  const filtered = filterItems(allItems, STATE.items);
+  const totalOpen = (p.items_by_status || {}).open ?? allItems.length;
+  const f = STATE.items;
+  const isFiltered = !!(f.q.trim() || f.kind !== "all" || f.state !== "all" || f.topic !== "all");
+  let msg = `Showing ${filtered.length} of ${allItems.length} tracked items`;
+  if (totalOpen > allItems.length) msg += ` (newest ${allItems.length} of ${totalOpen} open)`;
+  return `<span>${esc(msg)}</span>` +
+    (isFiltered ? `<button class="link-btn" id="resetItemFilters">Reset filters</button>` : "");
+}
+
+function renderItemsTab(p) {
+  const allItems = p.open_items || [];
+  const kindCounts = {};
+  const topicCounts = new Map();
+  for (const i of allItems) {
+    kindCounts[i.kind] = (kindCounts[i.kind] || 0) + 1;
+    const t = i.topic || "(no topic)";
+    topicCounts.set(t, (topicCounts.get(t) || 0) + 1);
+  }
+  const topics = [...topicCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (STATE.items.topic !== "all" && !topicCounts.has(STATE.items.topic)) {
+    topicCounts.set(STATE.items.topic, 0);
+    topics.push([STATE.items.topic, 0]);
+  }
+  const topicOpts = `<option value="all"${STATE.items.topic === "all" ? " selected" : ""}>All topics (${topics.length})</option>` +
+    topics.map(([t, c]) => `<option value="${esc(t)}"${STATE.items.topic === t ? " selected" : ""}>${esc(t)} (${c})</option>`).join("");
+
+  const kindPills = [["all", "All kinds", allItems.length]]
+    .concat(["commitment", "promise", "watch", "curiosity"]
+      .filter(k => kindCounts[k] || STATE.items.kind === k)
+      .map(k => [k, KIND_SHORT[k] || k, kindCounts[k] || 0]))
+    .map(([k, lab, n]) =>
+      `<button class="pill" data-item-kind="${k}" aria-pressed="${STATE.items.kind === k}">${esc(lab)} <span class="pill-count">${n}</span></button>`
+    ).join("");
+
+  const statePills = [
+    ["all", "Any state"],
+    ["active", "Active"],
+    ["snoozed", "Snoozed"],
+    ["due", "Has due date"],
+    ["liked", "Liked"],
+    ["meh", "Meh"],
+  ].map(([s, lab]) =>
+    `<button class="pill" data-item-state="${s}" aria-pressed="${STATE.items.state === s}">${esc(lab)}</button>`
+  ).join("");
+
+  return `<div class="panel">` +
+    `<div class="filterbar" role="region" aria-label="Tracked item filters">` +
+      `<div class="filter-row">` +
+        `<input class="search-input" id="itemSearch" type="search" value="${esc(STATE.items.q)}" placeholder="Search items or topics…" aria-label="Search tracked items">` +
+        `<select class="filter-select" id="itemTopicFilter" aria-label="Filter by topic">${topicOpts}</select>` +
+      `</div>` +
+      `<div class="filter-row">` +
+        `<div class="pills" role="group" aria-label="Item kind">${kindPills}</div>` +
+        `<div class="pills" role="group" aria-label="Item state">${statePills}</div>` +
+      `</div>` +
+      `<div class="filter-meta" id="itemsMeta">${itemsFilterMeta(p)}</div>` +
+    `</div>` +
+    `<div id="itemsResults">${renderItemsList(p)}</div>` +
+    `</div>`;
+}
+
+function renderActivityRows(p) {
+  const ev = p.events || {};
+  const allEvents = ev.recent || [];
+  if (!allEvents.length) {
+    return '<p class="empty">No checks recorded in this window yet.</p>';
+  }
+  const filtered = filterActivity(allEvents, STATE.activity);
+  if (!filtered.length) {
+    return '<p class="empty">No checks match the current filters.</p>';
+  }
+  const fbBtn = (profile, eventId, verdict, label) =>
+    `<button class="act"${EMBEDDED ? " disabled" : ""} data-profile="${esc(profile)}" ` +
+    `data-action="tick_feedback" data-event-id="${eventId}" data-verdict="${verdict}">${label}</button>`;
+  const fbChip = (fb) =>
+    `<span class="chip ${fb.verdict === "worth_it" || fb.verdict === "good_silent" ? "ok" : "warn"}"` +
+    `${fb.note ? ` title="${esc(fb.note)}"` : ""}>${esc(FB_LABEL[fb.verdict] || fb.verdict)}</span>` +
+    `${fb.note ? ` <span class="muted small">“${esc(fb.note)}”</span>` : ""}`;
+  const verdictBtns = {
+    worth_it: "Worth it", not_worth_it: "Not worth it",
+    good_silent: "Good call", should_have_spoken: "Should have spoken",
+  };
+  const rowsHtml = filtered.map(e => {
+    const dstate = e.delivery_state;
+    const confirmed = dstate === "confirmed";
+    const handoff = dstate === "fallback_handoff";
+    const unverified = dstate === "unverified";
+    const outcomeKey = handoff || unverified ? dstate : e.status;
+    const isWaiting = String(e.detail || "").startsWith("waiting for spontaneous");
+    const itemsLine = e.items && e.items.length
+      ? `<span class="what muted">About: ${longText(e.items.map(i => i.text).join(" · "))}</span>`
+      : "";
+    let what = "";
+    if (confirmed) {
+      what = e.message
+        ? `<span class="what">“${longText(e.message)}”</span>`
+        : e.candidate
+          ? `<span class="what muted">Considered: ${longText(e.candidate)}</span>`
+          : itemsLine;
+    } else if (handoff || unverified) {
+      const label = handoff ? "Handed off" : "Accepted by the gateway";
+      what = (e.message ? `<span class="what muted">${label}: “${longText(e.message)}”</span>` : "") +
+        (e.candidate ? `<span class="what muted">Considered: ${longText(e.candidate)}</span>` : "") ||
+        itemsLine;
+    } else {
+      what = (e.message ? `<span class="what muted">Draft (not sent): “${longText(e.message)}”</span>` : "") +
+        (e.candidate ? `<span class="what muted">Considered: ${longText(e.candidate)}</span>` : "") ||
+        itemsLine ||
+        (isWaiting && p.next_candidate
+          ? `<span class="what muted">Next check-in would consider: ${esc(p.next_candidate.topic || "")} — ${longText(p.next_candidate.text)}</span>` : "");
+    }
+    const detailLine = isWaiting
+      ? `<br><span class="muted small">Not check-in time yet` +
+        (p.jitter_today && p.jitter_today.target_ts > Date.now() / 1000 - 3600
+          ? ` — next around ${fmtTime(p.jitter_today.target_ts)}` : "") +
+        `. Nothing was evaluated.</span>`
+      : e.detail ? `<br><span class="muted small">${esc(e.detail)}</span>` : "";
+    const reasonLine = !confirmed && e.reason
+      ? `<br><span class="muted small">Why: ${esc(e.reason)}</span>` : "";
+    const badge = confirmed
+      ? ` <span class="chip ${e.status === "pushed" ? "push" : "ok"}">${esc(e.channel || e.status)}</span>`
+      : handoff
+        ? ` <span class="chip info">fallback handoff</span>`
+        : (!unverified && e.source === "nudge" && e.status !== "empty"
+            ? ` <span class="chip warn">manual · not sent</span>` : "");
+    const eligible = e.eligible_verdicts || [];
+    let fbUi = "";
+    if (e.feedback) fbUi = `<span class="fbui">${fbChip(e.feedback)}</span>`;
+    else if (!EMBEDDED && eligible.length) fbUi = `<span class="fbui">` +
+      eligible.filter(v => verdictBtns[v]).map(v => fbBtn(p.profile, e.id, v, verdictBtns[v])).join("") +
+      `<input class="fbnote" data-event-id="${e.id}" placeholder="note (optional)" maxlength="200" aria-label="Feedback note"></span>`;
+    return `<tr><td><b>${fmtAgo(e.ts)}</b><br><span class="muted small">${fmtTime(e.ts)}</span></td>` +
+      `<td>${esc(STATUS_PLAIN[outcomeKey] || outcomeKey)}${badge}${what}` +
+      `${detailLine}${reasonLine}${fbUi}</td>` +
+      `<td>${e.score ?? "—"}</td></tr>`;
+  }).join("");
+  return `<table><tr><th>When</th><th>What happened</th><th>Gate score</th></tr>${rowsHtml}</table>`;
+}
+
+function activityFilterMeta(p) {
+  const ev = p.events || {};
+  const allEvents = ev.recent || [];
+  const filtered = filterActivity(allEvents, STATE.activity);
+  const f = STATE.activity;
+  const isFiltered = !!(f.q.trim() || f.outcome !== "all" || f.verdict !== "all" || f.source !== "all" || f.score !== "all");
+  const fbSummary = Object.entries(ev.feedback_by_verdict || {})
+    .map(([v, n]) => `${esc(FB_LABEL[v] || v)} ×${n}`).join(" · ");
+  let msg = `Showing ${filtered.length} of ${allEvents.length} recent checks`;
+  if ((ev.total || 0) > allEvents.length) msg += ` (${ev.total} total in window)`;
+  return `<span>${esc(msg)}${fbSummary ? ` · Verdicts: ${fbSummary}` : ""}</span>` +
+    (isFiltered ? `<button class="link-btn" id="resetActivityFilters">Reset filters</button>` : "");
+}
+
+function renderActivityTab(p) {
+  const allEvents = (p.events || {}).recent || [];
+  const outcomeCounts = {};
+  for (const e of allEvents) {
+    const g = activityOutcomeGroup(e);
+    outcomeCounts[g] = (outcomeCounts[g] || 0) + 1;
+  }
+  const outcomePills = [
+    ["all", "All", allEvents.length],
+    ["sent", "Sent", outcomeCounts.sent || 0],
+    ["handoff", "Handoff", outcomeCounts.handoff || 0],
+    ["silent", "Silent", outcomeCounts.silent || 0],
+    ["not_sent", "Not sent", outcomeCounts.not_sent || 0],
+    ["error", "Errors", outcomeCounts.error || 0],
+  ].filter(([k, , n]) => k === "all" || n > 0 || STATE.activity.outcome === k)
+   .map(([k, lab, n]) =>
+     `<button class="pill" data-act-outcome="${k}" aria-pressed="${STATE.activity.outcome === k}">${esc(lab)} <span class="pill-count">${n}</span></button>`
+   ).join("");
+
+  const verdictOpts = [
+    ["all", "All verdicts"],
+    ["needs", "Needs verdict"],
+    ["labeled", "Already labeled"],
+    ["worth_it", "Worth it"],
+    ["not_worth_it", "Not worth it"],
+    ["good_silent", "Good call staying silent"],
+    ["should_have_spoken", "Should have spoken"],
+  ].map(([v, lab]) => `<option value="${v}"${STATE.activity.verdict === v ? " selected" : ""}>${esc(lab)}</option>`).join("");
+
+  const sourceOpts = [
+    ["all", "All sources"],
+    ["tick", "Scheduled tick"],
+    ["nudge", "Manual nudge"],
+  ].map(([v, lab]) => `<option value="${v}"${STATE.activity.source === v ? " selected" : ""}>${esc(lab)}</option>`).join("");
+
+  const scoreOpts = [
+    ["all", "Any score"],
+    ["scored", "Scored only"],
+    ["ge7", "Score ≥ 7"],
+    ["lt7", "Score < 7"],
+  ].map(([v, lab]) => `<option value="${v}"${STATE.activity.score === v ? " selected" : ""}>${esc(lab)}</option>`).join("");
+
+  return `<div class="panel">` +
+    `<div class="filterbar" role="region" aria-label="Recent activity filters">` +
+      `<div class="filter-row">` +
+        `<input class="search-input" id="actSearch" type="search" value="${esc(STATE.activity.q)}" placeholder="Search messages, candidates, reasons…" aria-label="Search recent activity">` +
+        `<select class="filter-select" id="actVerdictFilter" aria-label="Filter by verdict">${verdictOpts}</select>` +
+        `<select class="filter-select" id="actSourceFilter" aria-label="Filter by source">${sourceOpts}</select>` +
+        `<select class="filter-select" id="actScoreFilter" aria-label="Filter by score">${scoreOpts}</select>` +
+      `</div>` +
+      `<div class="filter-row"><div class="pills" role="group" aria-label="Outcome">${outcomePills}</div></div>` +
+      `<div class="filter-meta" id="activityMeta">${activityFilterMeta(p)}</div>` +
+    `</div>` +
+    `<div id="activityResults">${renderActivityRows(p)}</div>` +
+    `</div>`;
+}
+
+function updateItemsResults(p) {
+  const res = document.getElementById("itemsResults");
+  const meta = document.getElementById("itemsMeta");
+  if (res) res.innerHTML = renderItemsList(p);
+  if (meta) meta.innerHTML = itemsFilterMeta(p);
+  document.querySelectorAll("[data-item-kind]").forEach(b =>
+    b.setAttribute("aria-pressed", String(b.dataset.itemKind === STATE.items.kind)));
+  document.querySelectorAll("[data-item-state]").forEach(b =>
+    b.setAttribute("aria-pressed", String(b.dataset.itemState === STATE.items.state)));
+  const reset = document.getElementById("resetItemFilters");
+  if (reset) reset.addEventListener("click", () => {
+    STATE.items = { q: "", kind: "all", state: "all", topic: "all" };
+    render(LAST_DATA);
+  });
+}
+
+function updateActivityResults(p) {
+  const res = document.getElementById("activityResults");
+  const meta = document.getElementById("activityMeta");
+  if (res) res.innerHTML = renderActivityRows(p);
+  if (meta) meta.innerHTML = activityFilterMeta(p);
+  document.querySelectorAll("[data-act-outcome]").forEach(b =>
+    b.setAttribute("aria-pressed", String(b.dataset.actOutcome === STATE.activity.outcome)));
+  const reset = document.getElementById("resetActivityFilters");
+  if (reset) reset.addEventListener("click", () => {
+    STATE.activity = { q: "", outcome: "all", verdict: "all", source: "all", score: "all" };
+    render(LAST_DATA);
+  });
+}
+
+function renderProfileView(data) {
+  const profiles = data.profiles || [];
+  const p = activeProfile(data);
+  if (!p) return '<p class="empty">No pulse-lite databases found under this home.</p>';
+  syncHash();
+
+  let profileBar = "";
+  if (profiles.length > 1) {
+    const btns = profiles.map(prof => {
+      const h = profileHealth(prof);
+      return `<button class="profile-btn" role="tab" aria-selected="${prof.profile === p.profile}" data-profile-tab="${esc(prof.profile)}">` +
+        `<span class="dot ${h.healthCls}"></span><span>${esc(prof.profile)}</span>` +
+        `<span class="pill-count">${h.openCount}</span></button>`;
+    }).join("");
+    profileBar = `<div class="profile-bar" role="tablist" aria-label="Profiles">${btns}</div>`;
+  }
+
+  const h = profileHealth(p);
+  const evCount = (p.events && p.events.recent ? p.events.recent.length : 0);
+  const tabDefs = [
+    ["overview", "Overview", null],
+    ["items", "Tracked items", h.openCount],
+    ["activity", "Recent activity", evCount],
+  ];
+  const tabsHtml = `<div class="tabs" role="tablist" aria-label="Dashboard sections">` +
+    tabDefs.map(([id, label, count]) =>
+      `<button class="tab" role="tab" id="tab-${id}" aria-controls="panel-${id}" aria-selected="${STATE.tab === id}" data-tab="${id}">` +
+      `${esc(label)}${count !== null ? ` <span class="badge">${count}</span>` : ""}</button>`
+    ).join("") + `</div>`;
+
+  let bodyHtml = "";
+  if (STATE.tab === "overview") bodyHtml = renderOverview(p);
+  else if (STATE.tab === "items") bodyHtml = renderItemsTab(p);
+  else bodyHtml = renderActivityTab(p);
+
+  return profileBar +
+    `<section class="profile">` +
+      `<h2>${esc(p.profile)} <span class="chip ${h.healthCls}">${esc(h.health)}</span></h2>` +
+      (p.error ? `<p class="chip bad">Couldn't read this database: ${esc(p.error)}</p>` : "") +
+      tabsHtml +
+      `<div role="tabpanel" id="panel-${STATE.tab}" aria-labelledby="tab-${STATE.tab}">${bodyHtml}</div>` +
+    `</section>`;
+}
+
+function bindEvents(data) {
+  const p = activeProfile(data);
+  if (!p) return;
+
+  document.querySelectorAll("[data-profile-tab]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.profileTab;
+      if (next && next !== STATE.profile) {
+        STATE.profile = next;
+        STATE.items.topic = "all";
+        render(LAST_DATA);
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-tab]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      STATE.tab = btn.dataset.tab;
+      render(LAST_DATA);
+    });
+  });
+
+  document.querySelectorAll("[data-jump='needs-verdict']").forEach(btn => {
+    btn.addEventListener("click", () => {
+      STATE.tab = "activity";
+      STATE.activity = { q: "", outcome: "all", verdict: "needs", source: "all", score: "all" };
+      render(LAST_DATA);
+    });
+  });
+
+  document.querySelectorAll("[data-jump='errors']").forEach(btn => {
+    btn.addEventListener("click", () => {
+      STATE.tab = "activity";
+      STATE.activity = { q: "", outcome: "error", verdict: "all", source: "all", score: "all" };
+      render(LAST_DATA);
+    });
+  });
+
+  document.querySelectorAll("[data-jump-topic]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      STATE.tab = "items";
+      STATE.items = { q: "", kind: "all", state: "all", topic: btn.dataset.jumpTopic };
+      render(LAST_DATA);
+    });
+  });
+
+  const itemSearch = document.getElementById("itemSearch");
+  if (itemSearch) {
+    itemSearch.addEventListener("input", e => {
+      STATE.items.q = e.target.value;
+      updateItemsResults(p);
+    });
+  }
+  const itemTopic = document.getElementById("itemTopicFilter");
+  if (itemTopic) {
+    itemTopic.addEventListener("change", e => {
+      STATE.items.topic = e.target.value;
+      updateItemsResults(p);
+    });
+  }
+  document.querySelectorAll("[data-item-kind]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      STATE.items.kind = btn.dataset.itemKind;
+      updateItemsResults(p);
+    });
+  });
+  document.querySelectorAll("[data-item-state]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      STATE.items.state = btn.dataset.itemState;
+      updateItemsResults(p);
+    });
+  });
+  const resetItems = document.getElementById("resetItemFilters");
+  if (resetItems) {
+    resetItems.addEventListener("click", () => {
+      STATE.items = { q: "", kind: "all", state: "all", topic: "all" };
+      render(LAST_DATA);
+    });
+  }
+
+  const actSearch = document.getElementById("actSearch");
+  if (actSearch) {
+    actSearch.addEventListener("input", e => {
+      STATE.activity.q = e.target.value;
+      updateActivityResults(p);
+    });
+  }
+  const actVerdict = document.getElementById("actVerdictFilter");
+  if (actVerdict) {
+    actVerdict.addEventListener("change", e => {
+      STATE.activity.verdict = e.target.value;
+      updateActivityResults(p);
+    });
+  }
+  const actSource = document.getElementById("actSourceFilter");
+  if (actSource) {
+    actSource.addEventListener("change", e => {
+      STATE.activity.source = e.target.value;
+      updateActivityResults(p);
+    });
+  }
+  const actScore = document.getElementById("actScoreFilter");
+  if (actScore) {
+    actScore.addEventListener("change", e => {
+      STATE.activity.score = e.target.value;
+      updateActivityResults(p);
+    });
+  }
+  document.querySelectorAll("[data-act-outcome]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      STATE.activity.outcome = btn.dataset.actOutcome;
+      updateActivityResults(p);
+    });
+  });
+  const resetAct = document.getElementById("resetActivityFilters");
+  if (resetAct) {
+    resetAct.addEventListener("click", () => {
+      STATE.activity = { q: "", outcome: "all", verdict: "all", source: "all", score: "all" };
+      render(LAST_DATA);
+    });
+  }
+}
+
+function render(data) {
+  LAST_DATA = data;
+  LAST_OK = data.generated_at;
+  LOAD_FAILED = null;
+  paintUpdated();
+  const activeEl = document.activeElement;
+  const focusId = activeEl && (activeEl.id === "itemSearch" || activeEl.id === "actSearch") ? activeEl.id : null;
+  const selStart = focusId ? activeEl.selectionStart : null;
+  const selEnd = focusId ? activeEl.selectionEnd : null;
+
+  const main = document.getElementById("main");
+  main.innerHTML = renderProfileView(data);
+  bindEvents(data);
+
+  if (focusId) {
+    const restored = document.getElementById(focusId);
+    if (restored) {
+      restored.focus();
+      try { restored.setSelectionRange(selStart, selEnd); } catch (_) {}
+    }
+  }
+}
+let LAST_OK = null, LOAD_FAILED = null, LOADING = false;
+const POLL_SECONDS = 60;
+function paintUpdated() {
+  const box = document.getElementById("updated");
+  const text = document.getElementById("updatedText");
+  if (!box || !text) return;
+  if (EMBEDDED) { text.textContent = "snapshot from " + fmtTime(EMBEDDED.generated_at); return; }
+  const age = LAST_OK ? Date.now() / 1000 - LAST_OK : null;
+  box.classList.toggle("down", !!LOAD_FAILED);
+  box.classList.toggle("stale", !LOAD_FAILED && age !== null && age > POLL_SECONDS * 2.5);
+  if (LOAD_FAILED) text.textContent = "can't reach the server (" + LOAD_FAILED + ")" +
+    (LAST_OK ? " · showing data from " + fmtAgo(LAST_OK) : "");
+  else text.textContent = LAST_OK ? "updated " + fmtAgo(LAST_OK) +
+    (LAST_DATA && LAST_DATA.home ? " · " + LAST_DATA.home : "") : "loading…";
+}
+async function load() {
+  if (EMBEDDED) { render(EMBEDDED); return; }
+  if (LOADING) return;
+  LOADING = true;
+  const btn = document.getElementById("refreshBtn");
+  btn.classList.add("spinning");
+  try {
+    const r = await fetch("/api/data?hours=" + HOURS, { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    render(await r.json());
+  } catch (err) {
+    LOAD_FAILED = err.message || "network error";
+    if (!LAST_DATA) document.getElementById("main").innerHTML =
+      `<p class="alert bad"><b>Failed to load data</b>${esc(LOAD_FAILED)}. Is the dashboard server running?</p>`;
+    paintUpdated();
+  } finally {
+    LOADING = false;
+    btn.classList.remove("spinning");
+  }
+}
+function pollTick() {
+  if (document.hidden) return;
+  const editingNote = [...document.querySelectorAll(".fbnote")].some(
+    el => el === document.activeElement || el.value.trim().length > 0
+  );
+  if (!editingNote) load();
+}
+document.querySelectorAll("[data-hours]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    HOURS = Number(btn.dataset.hours);
+    document.querySelectorAll("[data-hours]").forEach(b =>
+      b.setAttribute("aria-pressed", String(b === btn)));
+    load();
+  });
+});
+document.getElementById("refreshBtn").addEventListener("click", load);
+// Theme: auto (follows the OS) → light → dark, remembered per browser.
+const THEMES = ["auto", "light", "dark"];
+function applyTheme(t) {
+  if (t === "auto") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", t);
+  document.getElementById("themeBtn").textContent = "Theme: " + t;
+}
+let THEME = "auto";
+try { THEME = localStorage.getItem("pulse-lite-theme") || "auto"; } catch (_) {}
+if (!THEMES.includes(THEME)) THEME = "auto";
+applyTheme(THEME);
+document.getElementById("themeBtn").addEventListener("click", () => {
+  THEME = THEMES[(THEMES.indexOf(THEME) + 1) % THEMES.length];
+  try { localStorage.setItem("pulse-lite-theme", THEME); } catch (_) {}
+  applyTheme(THEME);
+});
+document.addEventListener("click", ev => {
+  const el = ev.target.closest("[data-expand]");
+  if (el) el.classList.toggle("open");
+});
+document.addEventListener("keydown", ev => {
+  const tag = (ev.target && ev.target.tagName) || "";
+  if (ev.metaKey || ev.ctrlKey || ev.altKey || /INPUT|TEXTAREA|SELECT/.test(tag)) return;
+  if (ev.key === "/") {
+    const box = document.getElementById("itemSearch") || document.getElementById("actSearch");
+    if (box) { ev.preventDefault(); box.focus(); }
+    else if (LAST_DATA) {
+      ev.preventDefault(); STATE.tab = "items"; render(LAST_DATA);
+      document.getElementById("itemSearch")?.focus();
+    }
+  } else if (ev.key === "r" && !EMBEDDED) load();
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !EMBEDDED && (!LAST_OK || Date.now() / 1000 - LAST_OK > POLL_SECONDS)) load();
+});
+setInterval(paintUpdated, 15000);
+let toastTimer = null;
+function showToast(msg, bad) {
+  const t = document.getElementById("toast");
+  t.textContent = msg; t.className = bad ? "bad" : ""; t.style.display = "block";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.style.display = "none"; }, 4000);
+}
+document.addEventListener("click", async (ev) => {
+  const btn = ev.target.closest(".act");
+  if (!btn || EMBEDDED) return;
+  const { profile, action, id, topic, days } = btn.dataset;
+  if (action === "tick_feedback") {
+    const eventId = Number(btn.dataset.eventId);
+    const noteInput = btn.closest("tr")?.querySelector(".fbnote");
+    const note = noteInput ? noteInput.value.trim() : "";
+    btn.disabled = true;
+    try {
+      const r = await fetch("/api/action", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profile, action: "tick_feedback",
+          event_id: eventId, verdict: btn.dataset.verdict, note }),
+      });
+      let payload = {};
+      try { payload = await r.json(); } catch (_) {}
+      if (!r.ok || !payload.ok) {
+        const err = new Error(payload.error || ("HTTP " + r.status));
+        err.httpStatus = r.status;
+        err.actionStatus = payload.status;
+        throw err;
+      }
+      const slot = btn.closest(".fbui");
+      if (slot) slot.innerHTML =
+        `<span class="chip ${btn.dataset.verdict === "worth_it" || btn.dataset.verdict === "good_silent" ? "ok" : "warn"}">${esc(btn.textContent)}</span>` +
+        (note ? ` <span class="muted small">“${esc(note)}”</span>` : "");
+      showToast("Feedback recorded — thanks, this trains the gate via evals.", false);
+      load();
+    } catch (err) {
+      showToast("Feedback failed: " + err.message, true);
+      if (err.httpStatus === 404 || err.actionStatus === "not_found") load();
+      else btn.disabled = false;
+    }
+    return;
+  }
+  if (action === "done" && !confirm("Close item #" + id + "? It will not be nudged again.")) return;
+  btn.disabled = true;
+  try {
+    const r = await fetch("/api/action", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile, action,
+        item_id: Number(id), topic: topic || undefined,
+        days: days ? Number(days) : undefined }),
+    });
+    let payload = {};
+    try { payload = await r.json(); } catch (_) {}
+    if (!r.ok || !payload.ok) {
+      const err = new Error(payload.error || ("HTTP " + r.status));
+      err.httpStatus = r.status;
+      err.actionStatus = payload.status;
+      throw err;
+    }
+    // Optimistic on-row feedback: show the effect on the item itself right
+    // away (the reload below then re-renders the authoritative state).
+    const row = btn.closest(".itemrow");
+    if (row) {
+      const slot = row.querySelector(".itemstatus");
+      const chip = (cls, label) => `<span class="chip ${cls}">${label}</span>`;
+      if (slot) {
+        if (action === "done") slot.innerHTML = chip("ok", "Done ✓");
+        else if (action === "snooze") slot.innerHTML = chip("warn", "Snoozed" +
+          (days ? " for " + days + "d" : ""));
+        else if (action === "meh") slot.innerHTML = chip("bad", "You marked this Meh");
+        else if (action === "liked") slot.innerHTML = chip("ok", "You liked this");
+      }
+      if (action === "done" || action === "snooze") row.classList.add("dim");
+      row.querySelectorAll(".act").forEach(b => { b.disabled = true; });
+    }
+    showToast(action + " applied to #" + id + " (" + profile + ")", false);
+    await load();
+  } catch (err) {
+    showToast("Action failed: " + err.message, true);
+    if (err.httpStatus === 404 || err.actionStatus === "not_found") load();
+    else btn.disabled = false;
+  }
+});
+if (EMBEDDED) {
+  document.querySelector("[data-hours]").closest(".seg").style.display = "none";
+  document.getElementById("refreshBtn").style.display = "none";
+}
+load();
+if (!EMBEDDED) timer = setInterval(pollTick, 60000);
+</script>
+</body>
+</html>
