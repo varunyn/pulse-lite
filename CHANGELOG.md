@@ -3,11 +3,12 @@
 All notable changes to `hermes-pulse-lite` are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and versions follow `plugin.yaml`. `v0.1.0` and `v0.2.0` are git tags; the
-intermediate `0.2.1`–`0.3.3` versions were deployment milestones of the same
-codebase and are listed here so the history stays in one place.
+and versions follow `plugin.yaml`. `v0.1.0`, `v0.2.0` and `v0.4.0` are git tags;
+the intermediate `0.2.1`–`0.3.3` versions were deployment milestones of the
+same codebase and are listed here so the history stays in one place. Releases
+are published automatically from this file (see README, "Releasing").
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-09
 
 ### Added
 

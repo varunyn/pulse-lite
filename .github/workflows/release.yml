@@ -1,0 +1,52 @@
+name: CI & release
+
+# Every PR and push runs the tests and checks that CHANGELOG.md has a section
+# for the plugin.yaml version. A push to main whose plugin.yaml version has no
+# v<version> tag yet creates that tag and a GitHub release from the section.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml
+      - run: python -m unittest discover -s tests
+      - name: Changelog has a section for the plugin.yaml version
+        run: python .github/scripts/release_notes.py notes > /dev/null
+
+  release:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Release v<plugin.yaml version> if it is not tagged yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(python3 .github/scripts/release_notes.py version)"
+          tag="v${version}"
+          if git rev-parse -q --verify "refs/tags/${tag}" > /dev/null; then
+            echo "${tag} already exists; nothing to release."
+            exit 0
+          fi
+          python3 .github/scripts/release_notes.py notes > "${RUNNER_TEMP}/notes.md"
+          gh release create "${tag}" --target "${GITHUB_SHA}" --title "${tag}" \
+            --notes-file "${RUNNER_TEMP}/notes.md" --latest

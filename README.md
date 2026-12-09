@@ -166,6 +166,18 @@ PYTHONPATH=/opt/hermes HERMES_HOME=/opt/data/profiles/daily \
 
 Pass `--no-langfuse` for offline local runs, or `--suite extraction|gate` to run one suite.
 
+## Releasing
+
+Releases are automated by `.github/workflows/release.yml`. To cut one:
+
+1. In the PR, bump `version` in `plugin.yaml` and add a matching
+   `## [x.y.z] - YYYY-MM-DD` section to `CHANGELOG.md`. CI fails if the
+   section is missing or empty.
+2. Merge to `main`. When `v<version>` is not tagged yet, the workflow runs the
+   tests, creates the tag on the merge commit, and publishes a GitHub release
+   whose notes are that changelog section. Pushes that keep the version
+   unchanged do not release.
+
 ## License
 
 MIT
