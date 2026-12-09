@@ -144,7 +144,7 @@ class IncrementalExtractionTestCase(unittest.TestCase):
                  "due": None, "explicit": True},
             ],
             "resolved": [
-                {"id": passport_id, "status": "done", "evidence": "I renewed my passport!"},
+                {"id": passport_id, "status": "completed", "evidence": "I renewed my passport!"},
                 {"id": portal_id, "status": "cancelled", "evidence": "Cancel the portal check too"},
             ],
         })
