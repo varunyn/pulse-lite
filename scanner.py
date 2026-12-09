@@ -35,6 +35,7 @@ INJECTION_PERMISSION_DETAIL = (
     "Gateway injection permission denied. Enable "
     "plugins.entries.pulse-lite.allow_gateway_injection for this profile."
 )
+INJECTION_UNVERIFIED_DETAIL = "Gateway accepted the nudge, but transcript verification was unavailable."
 # Legacy framing prefix, kept only so transcripts injected before plain-text
 # injection (v0.3.3) are still recognised and excluded by the scanner. New
 # injections are plain text; see record_injected().
@@ -46,6 +47,7 @@ _GATEWAY_NUDGE_PREFIX = (
 
 class InjectionOutcome(Enum):
     DELIVERED = "delivered"
+    UNVERIFIED = "unverified"
     UNAVAILABLE = "unavailable"
     PERMISSION_DENIED = "permission_denied"
 
@@ -133,16 +135,39 @@ def connect() -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS home("
         " session_key TEXT PRIMARY KEY, set_at REAL NOT NULL)"
     )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS injected_nudges("
-        " text TEXT PRIMARY KEY, injected_at REAL NOT NULL)"
-    )
+    _ensure_injected_messages_table(conn)
     _ensure_nudges_table(conn)
     _ensure_jitter_table(conn)
     conn.commit()
     from . import serendipity
     serendipity.ensure_tables(conn)
     return conn
+
+
+def _ensure_injected_messages_table(conn: sqlite3.Connection) -> None:
+    """Create storage for verified, session-scoped message identities."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS injected_messages("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " session_id TEXT NOT NULL,"
+        " row_id INTEGER,"
+        " platform_message_id TEXT,"
+        " message_uid TEXT,"
+        " session_key TEXT NOT NULL DEFAULT '',"
+        " injected_at REAL NOT NULL)"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_injected_messages_session_row"
+        " ON injected_messages(session_id, row_id) WHERE row_id IS NOT NULL"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_injected_messages_session_uid"
+        " ON injected_messages(session_id, message_uid) WHERE message_uid IS NOT NULL"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_injected_messages_session_pmid"
+        " ON injected_messages(session_id, platform_message_id) WHERE platform_message_id IS NOT NULL"
+    )
 
 
 def _session_source(session_id: str) -> str:
@@ -210,7 +235,7 @@ def _hermes_bin() -> List[str]:
     return ["hermes"]
 
 
-def export_messages(session_id: str) -> tuple[List[Dict[str, str]], bool]:
+def export_messages(session_id: str) -> tuple[List[Dict[str, Any]], bool]:
     """Export transcript; (messages, ok). ok=False keeps the dirty row for retry."""
     try:
         done = subprocess.run(
@@ -223,7 +248,7 @@ def export_messages(session_id: str) -> tuple[List[Dict[str, str]], bool]:
         return [], False
     if getattr(done, "returncode", 1) != 0:
         return [], False
-    messages: List[Dict[str, str]] = []
+    messages: List[Dict[str, Any]] = []
     for line in (done.stdout or "").splitlines():
         line = line.strip()
         if not line:
@@ -232,6 +257,7 @@ def export_messages(session_id: str) -> tuple[List[Dict[str, str]], bool]:
             row = json.loads(line)
         except ValueError:
             continue
+        row_session_id = row.get("id") or row.get("session_id") or session_id
         for message in row.get("messages") or []:
             if not isinstance(message, dict) or message.get("role") not in ("user", "assistant"):
                 continue
@@ -241,7 +267,18 @@ def export_messages(session_id: str) -> tuple[List[Dict[str, str]], bool]:
                     str(p.get("text", "")) for p in content if isinstance(p, dict)
                 )
             if isinstance(content, str) and content.strip():
-                messages.append({"role": message["role"], "content": content.strip()})
+                entry: Dict[str, Any] = {"role": message["role"], "content": content.strip()}
+                msg_sid = message.get("session_id") or row_session_id
+                if isinstance(msg_sid, str) and msg_sid:
+                    entry["session_id"] = msg_sid
+                msg_id = message.get("id")
+                if isinstance(msg_id, int) and not isinstance(msg_id, bool):
+                    entry["id"] = msg_id
+                for meta_key in ("platform_message_id", "display_kind", "message_uid"):
+                    val = message.get(meta_key)
+                    if isinstance(val, str) and val.strip():
+                        entry[meta_key] = val.strip()
+                messages.append(entry)
     return messages, True
 
 
@@ -261,21 +298,62 @@ def format_gateway_nudge(text: str) -> str:
 
     Plain text only: the chat UI shows injected user-role content verbatim, so
     any framing line would be visible to the user. Synthetic turns are instead
-    recorded via record_injected() and excluded from later scans by exact text.
+    identified via Hermes durable gateway metadata and/or persisted row/session
+    identity recorded by record_injected().
     """
     return text
 
 
-def record_injected(text: str) -> None:
-    """Remember an injected nudge text so scan_session can exclude that turn."""
-    if not text:
+def _parse_pulse_lite_gateway_pmid(pmid: Any) -> Optional[str]:
+    """Return the pinned session_key (possibly '') if *pmid* is pulse-lite's
+    Hermes gateway admission identity ``["plugin", "pulse-lite", ...]``, else None."""
+    if not isinstance(pmid, str) or not pmid.startswith("["):
+        return None
+    try:
+        parsed = json.loads(pmid)
+    except ValueError:
+        return None
+    if (
+        isinstance(parsed, list)
+        and len(parsed) >= 2
+        and parsed[0] == "plugin"
+        and parsed[1] == "pulse-lite"
+    ):
+        return str(parsed[2]) if len(parsed) >= 3 and parsed[2] is not None else ""
+    return None
+
+
+def record_injected(
+    identity: Optional[Dict[str, Any]] = None,
+    *,
+    session_id: str = "",
+    row_id: Optional[int] = None,
+    platform_message_id: Optional[str] = None,
+    message_uid: Optional[str] = None,
+    session_key: str = "",
+) -> None:
+    """Remember a verified injected row's session-scoped identity for scan_session()."""
+    if isinstance(identity, dict):
+        session_id = session_id or str(identity.get("session_id") or "")
+        if row_id is None and identity.get("row_id") is not None:
+            row_id = int(identity["row_id"])
+        platform_message_id = platform_message_id or identity.get("platform_message_id")
+        message_uid = message_uid or identity.get("message_uid")
+        session_key = session_key or str(identity.get("session_key") or "")
+    sid = str(session_id or "").strip()
+    pmid = str(platform_message_id or "").strip() or None
+    uid = str(message_uid or "").strip() or None
+    rid = int(row_id) if row_id is not None and not isinstance(row_id, bool) else None
+    if not sid or (rid is None and pmid is None and uid is None):
         return
     try:
         conn = connect()
         try:
             conn.execute(
-                "INSERT OR REPLACE INTO injected_nudges(text, injected_at) VALUES(?, ?)",
-                (text, time.time()),
+                "INSERT OR IGNORE INTO injected_messages"
+                " (session_id, row_id, platform_message_id, message_uid, session_key, injected_at)"
+                " VALUES(?, ?, ?, ?, ?, ?)",
+                (sid, rid, pmid, uid, str(session_key or ""), time.time()),
             )
             conn.commit()
         finally:
@@ -284,32 +362,91 @@ def record_injected(text: str) -> None:
         logger.exception("pulse-lite: record_injected failed")
 
 
-def _injected_texts() -> set[str]:
+def _injected_identities(
+    session_ids: Optional[set[str]] = None,
+) -> set[tuple[str, str, Any]]:
     try:
         conn = connect()
         try:
-            rows = conn.execute("SELECT text FROM injected_nudges").fetchall()
+            if session_ids:
+                placeholders = ",".join("?" for _ in session_ids)
+                rows = conn.execute(
+                    "SELECT session_id, row_id, platform_message_id, message_uid"
+                    f" FROM injected_messages WHERE session_id IN ({placeholders})",
+                    tuple(sorted(session_ids)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT session_id, row_id, platform_message_id, message_uid"
+                    " FROM injected_messages"
+                ).fetchall()
         finally:
             conn.close()
     except Exception:  # noqa: BLE001
         return set()
-    return {str(r[0]) for r in rows}
+    identities: set[tuple[str, str, Any]] = set()
+    for sid, rid, pmid, uid in rows:
+        sid_str = str(sid or "")
+        if not sid_str:
+            continue
+        if rid is not None:
+            identities.add(("row", sid_str, int(rid)))
+        if pmid:
+            identities.add(("pmid", sid_str, str(pmid)))
+        if uid:
+            identities.add(("uid", sid_str, str(uid)))
+    return identities
+
+
+def _is_injected_message(
+    message: Dict[str, Any],
+    identities: set[tuple[str, str, Any]],
+    *,
+    session_id: str = "",
+) -> bool:
+    content = str(message.get("content") or "")
+    if content.startswith(_GATEWAY_NUDGE_PREFIX):
+        return True
+    if _parse_pulse_lite_gateway_pmid(message.get("platform_message_id")) is not None:
+        return True
+    msg_sid = str(message.get("session_id") or session_id or "")
+    if not msg_sid or not identities:
+        return False
+    msg_id = message.get("id")
+    if isinstance(msg_id, int) and not isinstance(msg_id, bool):
+        if ("row", msg_sid, msg_id) in identities:
+            return True
+    pmid = message.get("platform_message_id")
+    if isinstance(pmid, str) and pmid and ("pmid", msg_sid, pmid) in identities:
+        return True
+    uid = message.get("message_uid")
+    if isinstance(uid, str) and uid and ("uid", msg_sid, uid) in identities:
+        return True
+    return False
 
 
 def _exclude_gateway_nudges(
     messages: List[Dict[str, Any]],
-    injected_texts: Optional[set[str]] = None,
+    injected_identities: Optional[set[tuple[str, str, Any]]] = None,
+    *,
+    session_id: str = "",
 ) -> List[Dict[str, Any]]:
     """Drop the nudge and assistant output until the next genuine user message."""
-    if injected_texts is None:
-        injected_texts = _injected_texts()
+    if injected_identities is None:
+        sids = {
+            str(m["session_id"])
+            for m in messages
+            if isinstance(m, dict) and m.get("session_id")
+        }
+        if session_id:
+            sids.add(session_id)
+        injected_identities = _injected_identities(sids or None)
     kept: List[Dict[str, Any]] = []
     in_synthetic_turn = False
     for message in messages:
         role = message.get("role")
-        content = str(message.get("content") or "")
-        if role == "user" and (
-            content.startswith(_GATEWAY_NUDGE_PREFIX) or content.strip() in injected_texts
+        if role == "user" and _is_injected_message(
+            message, injected_identities, session_id=session_id
         ):
             in_synthetic_turn = True
             continue
@@ -416,7 +553,7 @@ def scan_session(
     if not exported:
         return {"status": "export_error", "session_id": session_id,
                 "detail": "transcript export failed; dirty row kept for retry"}
-    messages = _exclude_gateway_nudges(messages)
+    messages = _exclude_gateway_nudges(messages, session_id=session_id)
     too_short = len(messages) < MIN_SCAN_MESSAGES or not _has_user_message(messages)
     items = []
     if not too_short:
@@ -602,19 +739,15 @@ def build_digest(
     vault_include_paths: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Compose an organic nudge via the decision gate (or plain fallback if organic=False)."""
-    # Organic path: deduplicate by topic before applying the limit, so
-    # duplicate items on one topic cannot starve older distinct topics out
-    # of the gate's candidate pool. The plain fallback keeps its historical
-    # per-row listing.
-    items = (recent_distinct_items(limit=max(limit, 8)) if organic
-             else recent_items(limit=max(limit, 8)))
     if organic:
         from . import serendipity
+        now_dt = _chicago_now()
         try:
             conn = connect()
             try:
                 result = serendipity.choose_and_compose(
-                    conn, home(), items, _chicago_now(),
+                    conn, home(), _iter_recent_items(), now_dt,
+                    open_item_limit=max(limit, 8),
                     min_score=min_score,
                     serendipity_enabled=serendipity_enabled,
                     vault_path=vault_path,
@@ -645,6 +778,7 @@ def build_digest(
         return {"status": "empty", "text": "",
                 "detail": result.get("detail") or "decision gate unavailable"}
 
+    items = recent_items(limit=max(limit, 8))
     if not items:
         return {"status": "empty", "text": ""}
     lines = [f"Pulse-lite: {len(items)} open follow-up{'s' if len(items) != 1 else ''} —"]
@@ -698,49 +832,31 @@ def recent_items(limit: int = 20, status: str = "open", offset: int = 0,
 
 
 def recent_distinct_items(limit: int = 8, status: str = "open") -> List[Dict[str, Any]]:
-    """Newest unsnoozed item per topic, newest-first, capped at `limit` topics.
-
-    This is the gate's candidate pool, so it mirrors the gate's own
-    eligibility and topic identity exactly, in Python: snoozed items are
-    skipped (the gate drops them before deduping, so a snoozed newest item
-    never hides an older eligible one on the same topic), and topics are
-    compared as strip().lower() -- the gate's topic_key. Doing the dedupe
-    in Python rather than SQL keeps one owner for topic identity: SQL
-    lower()/trim() only handle ASCII, so Unicode case folds or non-ASCII
-    whitespace (NBSP etc.) would otherwise split/copy topics differently
-    from the gate. Pages newest-first until `limit` distinct topics are
-    found, so duplicates cannot starve older distinct topics out of the
-    pool. Paging is by keyset (id < last seen id), not OFFSET: rows
-    inserted or closed between page reads cannot shift the window, skip
-    an older distinct topic, or repeat a boundary row. Items whose topic
-    is empty after stripping are never deduplicated against each other
-    (mirroring the gate)."""
+    """Return the newest eligible items, keeping one per named topic."""
     if limit <= 0:
         return []
-    now = time.time()
-    result: List[Dict[str, Any]] = []
-    seen_topics: set[str] = set()
+    from . import serendipity
+    try:
+        conn = connect()
+    except Exception:  # noqa: BLE001
+        return []
+    try:
+        selector = serendipity.OpenItemSelector(conn, _chicago_now())
+    finally:
+        conn.close()
+    return list(selector.select(_iter_recent_items(status), limit))
+
+
+def _iter_recent_items(status: str = "open"):
+    """Page newest-first by item ID so writes cannot shift the next page."""
     batch_size = 64
     cursor: Optional[int] = None
-    while len(result) < limit:
+    while True:
         batch = recent_items(limit=batch_size, status=status, before_id=cursor)
-        if not batch:
-            break
-        cursor = batch[-1]["id"]
-        for item in batch:
-            if float(item.get("snooze_until") or 0) > now:
-                continue
-            topic_key = str(item.get("topic") or "").strip().lower()
-            if topic_key:
-                if topic_key in seen_topics:
-                    continue
-                seen_topics.add(topic_key)
-            result.append(item)
-            if len(result) >= limit:
-                break
+        yield from batch
         if len(batch) < batch_size:
-            break
-    return result
+            return
+        cursor = batch[-1]["id"]
 
 
 def mark_delivered(item_ids: List[int]) -> None:
@@ -1067,6 +1183,14 @@ def tick(
         logger.exception("pulse-lite: tick inject failed")
         return {"status": "error", "detail": str(exc)[:200],
                 "scanned": scanned}
+    if injection_outcome is InjectionOutcome.UNVERIFIED:
+        # An accepted injection may still land. Keep the reservation and avoid
+        # sending a second copy without evidence of rejection.
+        return {"status": "deferred", "detail": INJECTION_UNVERIFIED_DETAIL,
+                "score": digest.get("score"), "reason": digest.get("reason") or "",
+                "candidate_count": digest.get("candidate_count") or 0,
+                "message": digest.get("text") or "", "candidate": digest.get("candidate") or "",
+                "scanned": scanned}
     if not accepted:
         try:
             conn = connect()
@@ -1157,7 +1281,6 @@ def tick(
             "digest": digest["text"], "item_ids": digest.get("item_ids") or [],
             "score": digest.get("score"), "scanned": scanned, **permission_diagnostic,
         }
-    record_injected(digest["text"])
     try:
         conn = connect()
         try:

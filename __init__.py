@@ -136,6 +136,8 @@ def _do_nudge(limit: int = 3) -> Dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         logger.exception("pulse-lite: inject failed")
         return {"status": "error", "detail": str(exc)[:200], "digest": digest["text"]}
+    if outcome is scanner.InjectionOutcome.UNVERIFIED:
+        return {"status": "deferred", "detail": scanner.INJECTION_UNVERIFIED_DETAIL}
     if not outcome:
         if outcome is scanner.InjectionOutcome.PERMISSION_DENIED:
             return {"status": "permission_denied",
@@ -170,29 +172,91 @@ def _nudge_tool(args: Dict[str, Any] = None) -> str:
 ROUTE_VERIFY_SECONDS = 10.0
 
 
-def _transcript_contains(session_key: str, needle: str) -> bool:
-    """Whether *needle* already appears in the home session's transcript (state.db, read-only).
-    Any store trouble answers True (fail open): an unverifiable route must not double-send."""
-    if not session_key or not needle:
-        return True
+def _session_message_baseline(session_key: str) -> tuple[Optional[int], bool]:
+    """Capture the current max message rowid for *session_key* before injecting.
+
+    Returns ``(max_rowid, ok)``. ``ok=False`` means ``state.db`` could not be read.
+    """
+    if not session_key:
+        return None, False
     try:
         import sqlite3
 
         from . import scanner
 
-        escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         conn = sqlite3.connect(f"file:{scanner.home() / 'state.db'}?mode=ro", uri=True, timeout=5)
         try:
             row = conn.execute(
-                "SELECT 1 FROM messages m JOIN sessions s ON s.id = m.session_id"
-                " WHERE s.session_key = ? AND m.role = 'user' AND m.content LIKE ? ESCAPE '\\' LIMIT 1",
-                (session_key, f"%{escaped}%"),
+                "SELECT COALESCE(MAX(m.rowid), 0)"
+                " FROM messages m JOIN sessions s ON s.id = m.session_id"
+                " WHERE s.session_key = ?",
+                (session_key,),
             ).fetchone()
         finally:
             conn.close()
-        return row is not None
+        return int(row[0] or 0) if row else 0, True
     except Exception:  # noqa: BLE001
-        return True
+        return None, False
+
+
+def _find_fresh_injected_row(
+    session_key: str,
+    text: str,
+    *,
+    after_rowid: int,
+) -> tuple[Optional[Dict[str, Any]], bool]:
+    """Locate the newly persisted user-role row for this injection in ``state.db``.
+
+    Matches only rows strictly after *after_rowid* with exact text, preferring
+    Hermes durable gateway metadata (``platform_message_id`` and ``display_kind``)
+    when present so pre-existing history or concurrent human turns are never
+    mistaken for a routed delivery.
+    """
+    if not session_key or not text:
+        return None, False
+    try:
+        import sqlite3
+
+        from . import scanner
+
+        expected = text.strip()
+        conn = sqlite3.connect(f"file:{scanner.home() / 'state.db'}?mode=ro", uri=True, timeout=5)
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            row_id_expr = "m.id" if "id" in cols else "m.rowid"
+            pmid_expr = "m.platform_message_id" if "platform_message_id" in cols else "NULL"
+            dk_expr = "m.display_kind" if "display_kind" in cols else "NULL"
+            uid_expr = "m.message_uid" if "message_uid" in cols else "NULL"
+            rows = conn.execute(
+                f"SELECT {row_id_expr}, m.session_id, m.content, {pmid_expr}, {dk_expr}, {uid_expr}"
+                " FROM messages m JOIN sessions s ON s.id = m.session_id"
+                " WHERE s.session_key = ? AND m.role = 'user' AND m.rowid > ?"
+                " ORDER BY m.rowid ASC",
+                (session_key, after_rowid),
+            ).fetchall()
+        finally:
+            conn.close()
+        metadata_supported = "platform_message_id" in cols or "display_kind" in cols
+        for row_id, msg_sid, content, pmid, display_kind, uid in rows:
+            if str(content or "").strip() != expected:
+                continue
+            pmid_str = str(pmid).strip() if isinstance(pmid, str) and pmid.strip() else None
+            if pmid_str is not None:
+                pinned_key = scanner._parse_pulse_lite_gateway_pmid(pmid_str)
+                if pinned_key is None or (pinned_key and pinned_key != session_key):
+                    continue
+            elif metadata_supported and display_kind != "internal_notification":
+                continue
+            return {
+                "session_id": str(msg_sid or ""),
+                "row_id": int(row_id),
+                "platform_message_id": pmid_str,
+                "message_uid": str(uid).strip() if isinstance(uid, str) and uid.strip() else None,
+                "session_key": session_key,
+            }, True
+        return None, True
+    except Exception:  # noqa: BLE001
+        return None, False
 
 
 def _effective_injection_allowed(ctx: Any) -> Optional[bool]:
@@ -209,10 +273,10 @@ def _make_injector():
 
     ``inject_message`` returns True when the gateway merely *accepts* the injection;
     routing to a live session happens asynchronously and can silently fail (“not routed”
-    in the gateway log) for a stale/offline home session. Verify the injected text
-    actually lands in the home transcript before reporting success, so an offline home
-    is seen as offline and the push/Bot Chat fallback fires instead of a false
-    “delivered”.
+    in the gateway log) for a stale/offline home session. Verify a fresh persisted row
+    actually lands in the home transcript before reporting success, and record that
+    scoped row identity for scan exclusion, so an offline home falls back instead of a
+    false “delivered” and prior history never triggers a false positive.
     """
     ctx = _CTX
     if ctx is None:
@@ -221,17 +285,26 @@ def _make_injector():
     key = scanner.get_home() or ""
 
     def _inject(text: str) -> scanner.InjectionOutcome:
-        if not ctx.inject_message(scanner.format_gateway_nudge(text), session_key=key):
+        payload = scanner.format_gateway_nudge(text)
+        baseline_rowid, db_ok = _session_message_baseline(key)
+        if not ctx.inject_message(payload, session_key=key):
             if _effective_injection_allowed(ctx) is False:
                 logger.warning("pulse-lite: %s", scanner.INJECTION_PERMISSION_DETAIL)
                 return scanner.InjectionOutcome.PERMISSION_DENIED
             return scanner.InjectionOutcome.UNAVAILABLE
+        if not db_ok or baseline_rowid is None:
+            return scanner.InjectionOutcome.UNVERIFIED
         deadline = time.monotonic() + ROUTE_VERIFY_SECONDS
         while True:
-            if _transcript_contains(key, text[:80]):
-                scanner.record_injected(text)
+            matched, poll_ok = _find_fresh_injected_row(
+                key, payload, after_rowid=baseline_rowid
+            )
+            if matched is not None:
+                scanner.record_injected(matched)
                 return scanner.InjectionOutcome.DELIVERED
             if time.monotonic() >= deadline:
+                if not poll_ok:
+                    return scanner.InjectionOutcome.UNVERIFIED
                 logger.warning(
                     "pulse-lite: injection accepted but not routed to the home chat; treating as offline"
                 )

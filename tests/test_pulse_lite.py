@@ -1011,10 +1011,23 @@ class TestRouteVerification(PulseLiteTestCase):
         finally:
             conn.close()
 
-    def test_transcript_contains_finds_injected_text(self):
+    def test_fresh_injected_row_requires_new_exact_row(self):
         self._add_message("hello nudge world")
-        self.assertTrue(pkg._transcript_contains(self.key, "hello nudge"))
-        self.assertFalse(pkg._transcript_contains(self.key, "absent text"))
+        baseline, ok = pkg._session_message_baseline(self.key)
+        self.assertTrue(ok)
+        self.assertEqual(baseline, 1)
+        matched, poll_ok = pkg._find_fresh_injected_row(
+            self.key, "hello nudge world", after_rowid=baseline
+        )
+        self.assertTrue(poll_ok)
+        self.assertIsNone(matched)
+        self._add_message("hello nudge world")
+        matched, poll_ok = pkg._find_fresh_injected_row(
+            self.key, "hello nudge world", after_rowid=baseline
+        )
+        self.assertTrue(poll_ok)
+        self.assertEqual(matched["session_id"], "s1")
+        self.assertEqual(matched["row_id"], 2)
 
     def test_injector_rejects_accepted_but_unrouted_injection(self):
         pkg._CTX = types.SimpleNamespace(inject_message=lambda *a, **k: True)
@@ -1023,8 +1036,11 @@ class TestRouteVerification(PulseLiteTestCase):
         self.assertFalse(injector("never routed nudge"))
 
     def test_injector_accepts_routed_injection(self):
-        self._add_message("routed nudge text")
-        pkg._CTX = types.SimpleNamespace(inject_message=lambda *a, **k: True)
+        def fake_inject(payload, session_key=""):
+            self._add_message(payload)
+            return True
+
+        pkg._CTX = types.SimpleNamespace(inject_message=fake_inject)
         self.assertTrue(pkg._make_injector()("routed nudge text"))
 
 
@@ -1421,13 +1437,18 @@ class TestIssue1Fixes(PulseLiteTestCase):
 
     def test_scan_excludes_synthetic_nudge_exchange_but_keeps_real_short_chat(self):
         messages = [
-            {"role": "user", "content": scanner.format_gateway_nudge("Check your passport")},
-            {"role": "assistant", "content": "I should phrase this naturally."},
-            {"role": "assistant", "content": "You may want to check your passport today."},
-            {"role": "user", "content": "Actually, I renewed it this morning."},
-            {"role": "assistant", "content": "Great, that's done."},
+            {"id": 10, "session_id": "s-nudge-exchange", "role": "user",
+             "content": scanner.format_gateway_nudge("Check your passport")},
+            {"id": 11, "session_id": "s-nudge-exchange", "role": "assistant",
+             "content": "I should phrase this naturally."},
+            {"id": 12, "session_id": "s-nudge-exchange", "role": "assistant",
+             "content": "You may want to check your passport today."},
+            {"id": 13, "session_id": "s-nudge-exchange", "role": "user",
+             "content": "Actually, I renewed it this morning."},
+            {"id": 14, "session_id": "s-nudge-exchange", "role": "assistant",
+             "content": "Great, that's done."},
         ]
-        scanner.record_injected("Check your passport")
+        scanner.record_injected(session_id="s-nudge-exchange", row_id=10)
         scanner.export_messages = lambda _sid: (messages, True)
         captured = []
         aux = types.ModuleType("agent.auxiliary_client")
@@ -1450,7 +1471,7 @@ class TestIssue1Fixes(PulseLiteTestCase):
             {"role": "assistant", "content": "Old reply."},
             {"role": "user", "content": "Real message."},
         ]
-        kept = scanner._exclude_gateway_nudges(messages, injected_texts=set())
+        kept = scanner._exclude_gateway_nudges(messages, injected_identities=set())
         self.assertEqual([m["content"] for m in kept], ["Real message."])
 
 

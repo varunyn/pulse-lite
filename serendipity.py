@@ -20,8 +20,10 @@ import time
 import types
 import unicodedata
 import urllib.request
+from datetime import date, datetime
+from itertools import islice
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, TypedDict
+from typing import Any, Dict, Iterable, List, Optional, Tuple, TypedDict
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +122,11 @@ def _vault_root(
     return None
 
 
+_MNEMOSYNE_API_PAGE_SIZE = 200
+_MNEMOSYNE_API_MAX_PAGES = 10
+_MNEMOSYNE_TABLES = ("episodic_memory", "working_memory")
+
+
 def _mnemosyne_db_path(hermes_home: Path) -> Optional[Path]:
     root = hermes_home.parent.parent if hermes_home.parent.name == "profiles" else hermes_home
     for candidate in (
@@ -143,6 +150,182 @@ def _memory_origin_profile(session_id: Any) -> Optional[str]:
     return None
 
 
+def _memory_in_profile(session_id: Any, scope: Any, profile_name: str) -> bool:
+    origin = _memory_origin_profile(session_id)
+    return str(scope or "").strip().lower() == "global" or origin in (None, profile_name)
+
+
+def _normalize_mnemosyne_item(
+    item: Dict[str, Any],
+    *,
+    profile_name: str,
+    cutoff_iso: str,
+    now_iso: str,
+) -> Optional[Tuple[Tuple[float, str], Dict[str, Any]]]:
+    """Return ((importance, sort_ts), candidate) if item passes all filters, else None."""
+    status = str(item.get("status") or "").strip().lower()
+    if status in ("expired", "superseded"):
+        return None
+    if str(item.get("superseded_by") or "").strip():
+        return None
+    valid_until = str(item.get("valid_until") or "").strip()
+    if valid_until and valid_until <= now_iso:
+        return None
+
+    # Mnemosyne is one shared store for the whole deployment; memories carry
+    # no profile column, but their origin profile is stamped in session_id.
+    # Keep only this profile's memories (plus global/unknown-origin ones) so a
+    # memory from another profile never becomes a candidate here.
+    if not _memory_in_profile(item.get("session_id"), item.get("scope"), profile_name):
+        return None
+
+    content = str(item.get("content") or "").strip()
+    if len(content) < 25 or "[SILENT]" in content:
+        return None
+    ts = str(item.get("timestamp") or "")
+    if ts and ts[:10] > cutoff_iso:
+        return None  # too fresh; save for serendipity later
+
+    raw_imp = item.get("importance")
+    if raw_imp is None or raw_imp == "":
+        imp = 0.5
+    else:
+        try:
+            imp = float(raw_imp)
+        except (TypeError, ValueError):
+            return None
+    if not (imp >= 0.5):
+        return None
+
+    sort_ts = ts or str(item.get("created_at") or "")
+    candidate = {
+        "signal_key": f"mnemosyne:{item['id'] if item.get('id') not in (None, '') else hash(content)}",
+        "source": "mnemosyne",
+        "date": ts[:10] if ts else "",
+        "text": content[:320],
+        "importance": imp,
+    }
+    return (imp, sort_ts), candidate
+
+
+def _fetch_mnemosyne_api(
+    url: str,
+    *,
+    limit: int,
+    profile_name: str,
+    cutoff_iso: str,
+    now_iso: str,
+) -> Tuple[bool, List[Tuple[Tuple[float, str], Dict[str, Any]]]]:
+    """Return whether the API supplied a complete result, and any eligible rows."""
+    eligible: List[Tuple[Tuple[float, str], Dict[str, Any]]] = []
+    seen_raw_keys = set()
+    eligible_keys = set()
+    offset = 0
+
+    for _ in range(_MNEMOSYNE_API_MAX_PAGES):
+        req = urllib.request.Request(
+            f"{url}/api/memories?limit={_MNEMOSYNE_API_PAGE_SIZE}&offset={offset}"
+            "&sort=importance&kind=all&status=active",
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception:  # noqa: BLE001 - caller falls back to SQLite on incomplete results
+            break
+        page_items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(page_items, list):
+            break
+        if not page_items:
+            return True, eligible
+
+        new_in_page = 0
+        for item in page_items:
+            if not isinstance(item, dict):
+                continue
+            item_id = item.get("id")
+            raw_key = (
+                ("id", str(item_id))
+                if item_id not in (None, "")
+                else ("body", str(item.get("session_id") or ""), str(item.get("timestamp") or ""), str(item.get("content") or ""))
+            )
+            if raw_key in seen_raw_keys:
+                continue
+            seen_raw_keys.add(raw_key)
+            new_in_page += 1
+
+            norm = _normalize_mnemosyne_item(
+                item,
+                profile_name=profile_name,
+                cutoff_iso=cutoff_iso,
+                now_iso=now_iso,
+            )
+            if norm is not None:
+                eligible.append(norm)
+                eligible_keys.add(norm[1]["signal_key"])
+
+        if len(eligible_keys) >= limit or len(page_items) < _MNEMOSYNE_API_PAGE_SIZE:
+            return True, eligible
+        if new_in_page == 0:
+            break
+        offset += len(page_items)
+
+    return False, eligible
+
+
+def _fetch_mnemosyne_sqlite(
+    db_path: Path,
+    *,
+    limit: int,
+    profile_name: str,
+    cutoff_iso: str,
+    now_iso: str,
+) -> List[Tuple[Tuple[float, str], Dict[str, Any]]]:
+    """Fallback read-only SQLite scan across episodic_memory and working_memory."""
+    eligible: List[Tuple[Tuple[float, str], Dict[str, Any]]] = []
+    try:
+        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
+    except Exception:  # noqa: BLE001
+        return eligible
+
+    try:
+        db.row_factory = sqlite3.Row
+        db.create_function(
+            "pulse_in_profile", 2,
+            lambda session_id, scope: _memory_in_profile(session_id, scope, profile_name),
+        )
+        names = ("id", "content", "timestamp", "importance", "session_id", "scope",
+                 "created_at", "valid_until", "superseded_by")
+        for table in _MNEMOSYNE_TABLES:
+            cols = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+            if "content" not in cols:
+                continue
+            columns = ", ".join(name if name in cols else f"NULL AS {name}" for name in names)
+            rows = db.execute(
+                f"SELECT * FROM (SELECT {columns} FROM {table})"
+                " WHERE length(content) >= 25 AND pulse_in_profile(session_id, scope)"
+                " ORDER BY CAST(COALESCE(NULLIF(importance, ''), 0.5) AS REAL) DESC,"
+                " COALESCE(NULLIF(timestamp, ''), created_at, '') DESC, id"
+            )
+            table_keys = set()
+            for row in rows:
+                norm = _normalize_mnemosyne_item(
+                    dict(row), profile_name=profile_name, cutoff_iso=cutoff_iso, now_iso=now_iso,
+                )
+                if norm is None or norm[1]["signal_key"] in table_keys:
+                    continue
+                table_keys.add(norm[1]["signal_key"])
+                eligible.append(norm)
+                if len(table_keys) >= limit:
+                    break
+    except Exception:  # noqa: BLE001
+        return eligible
+    finally:
+        db.close()
+
+    return eligible
+
+
 def gather_mnemosyne_memories(
     hermes_home: Path,
     *,
@@ -150,72 +333,41 @@ def gather_mnemosyne_memories(
     min_age_days: float = 3.0,
 ) -> List[Dict[str, Any]]:
     """Fetch older episodic/high-importance memories from Mnemosyne (API first, DB fallback)."""
+    if limit <= 0:
+        return []
     now = time.time()
     cutoff_iso = time.strftime("%Y-%m-%d", time.gmtime(now - min_age_days * 86400))
-    raw_items: List[Dict[str, Any]] = []
-
-    url = os.environ.get("MNEMOSYNE_URL", "http://127.0.0.1:8765").rstrip("/")
-    try:
-        req = urllib.request.Request(f"{url}/api/memories?limit=60", method="GET")
-        with urllib.request.urlopen(req, timeout=2.0) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-            raw_items = list(payload.get("items") or [])
-    except Exception:  # noqa: BLE001 - fall back to read-only sqlite
-        db_path = _mnemosyne_db_path(hermes_home)
-        if db_path is not None:
-            try:
-                db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
-                try:
-                    rows = db.execute(
-                        "SELECT id, content, source, timestamp, importance, session_id FROM episodic_memory"
-                        " ORDER BY importance DESC, timestamp DESC LIMIT 40"
-                    ).fetchall()
-                    if not rows:
-                        rows = db.execute(
-                            "SELECT id, content, source, timestamp, importance, session_id FROM working_memory"
-                            " ORDER BY importance DESC, timestamp DESC LIMIT 40"
-                        ).fetchall()
-                    raw_items = [
-                        {"id": r[0], "content": r[1], "source": r[2],
-                         "timestamp": r[3], "importance": r[4], "session_id": r[5]}
-                        for r in rows
-                    ]
-                finally:
-                    db.close()
-            except Exception:  # noqa: BLE001
-                raw_items = []
-
-    # Mnemosyne is one shared store for the whole deployment; memories carry
-    # no profile column, but their origin profile is stamped in session_id.
-    # Keep only this profile's memories (plus global/unknown-origin ones) so a
-    # daily memory never becomes a nudge candidate in the hawaii profile, etc.
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now))
     profile_name = hermes_home.name.lower() if hermes_home.parent.name == "profiles" else ""
 
-    results: List[Dict[str, Any]] = []
-    for item in raw_items:
-        if str(item.get("scope") or "").lower() != "global":
-            origin = _memory_origin_profile(item.get("session_id"))
-            if origin and origin != profile_name:
-                continue
-        content = str(item.get("content") or "").strip()
-        if len(content) < 25 or "[SILENT]" in content:
-            continue
-        ts = str(item.get("timestamp") or "")
-        if ts and ts[:10] > cutoff_iso:
-            continue  # too fresh; save for serendipity later
-        imp = float(item.get("importance") or 0.5)
-        if imp < 0.5:
-            continue
-        results.append({
-            "signal_key": f"mnemosyne:{item.get('id') or hash(content)}",
-            "source": "mnemosyne",
-            "date": ts[:10] if ts else "",
-            "text": content[:320],
-            "importance": imp,
-        })
-        if len(results) >= limit:
-            break
-    return results
+    url = os.environ.get("MNEMOSYNE_URL", "http://127.0.0.1:8765").rstrip("/")
+    api_complete, eligible = _fetch_mnemosyne_api(
+        url,
+        limit=limit,
+        profile_name=profile_name,
+        cutoff_iso=cutoff_iso,
+        now_iso=now_iso,
+    )
+    if not api_complete:
+        db_path = _mnemosyne_db_path(hermes_home)
+        if db_path is not None:
+            eligible.extend(_fetch_mnemosyne_sqlite(
+                db_path,
+                limit=limit,
+                profile_name=profile_name,
+                cutoff_iso=cutoff_iso,
+                now_iso=now_iso,
+            ))
+
+    deduped: Dict[str, Tuple[Tuple[float, str], Dict[str, Any]]] = {}
+    for sort_key, candidate in eligible:
+        sig = candidate["signal_key"]
+        prev = deduped.get(sig)
+        if prev is None or sort_key > prev[0]:
+            deduped[sig] = (sort_key, candidate)
+
+    ranked = sorted(deduped.values(), key=lambda pair: pair[0], reverse=True)
+    return [candidate for _, candidate in ranked[:limit]]
 
 
 def gather_past_session_topics(
@@ -484,19 +636,131 @@ def _topic_cooldown_match(topic_key: str, nudged_topic: str) -> bool:
     return len(overlap) >= 2 and len(overlap) / len(candidate | nudged) >= 0.5
 
 
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_ISO_DATETIME_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?"
+)
+
+
+def item_topic_key(item: Dict[str, Any]) -> str:
+    """Canonical Python topic key (Unicode strip + lower, matching the gate)."""
+    return str(item.get("topic") or "").strip().lower()
+
+
+def _parse_due_date(due_value: Any, local_tz: Any = None) -> Optional[date]:
+    """Parse an item's `due` field into a real calendar date, or None."""
+    if isinstance(due_value, datetime):
+        if due_value.tzinfo is not None and local_tz is not None:
+            return due_value.astimezone(local_tz).date()
+        return due_value.date()
+    if isinstance(due_value, date):
+        return due_value
+    if not isinstance(due_value, str):
+        return None
+    raw = due_value.strip()
+    if not raw:
+        return None
+    if _ISO_DATE_RE.fullmatch(raw):
+        try:
+            return date.fromisoformat(raw)
+        except ValueError:
+            return None
+    if _ISO_DATETIME_RE.fullmatch(raw):
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        if dt.tzinfo is not None and local_tz is not None:
+            return dt.astimezone(local_tz).date()
+        return dt.date()
+    return None
+
+
+def _to_local_date_and_tz(now_dt: Any) -> Tuple[Optional[date], Any]:
+    if isinstance(now_dt, datetime):
+        return now_dt.date(), now_dt.tzinfo
+    if isinstance(now_dt, date):
+        return now_dt, None
+    if hasattr(now_dt, "date") and callable(now_dt.date):
+        d = now_dt.date()
+        if isinstance(d, date):
+            return d, getattr(now_dt, "tzinfo", None)
+    return _parse_due_date(now_dt), None
+
+
 def _recently_nudged_topics(conn: sqlite3.Connection, now: float) -> List[str]:
-    """Topics (lowercased) with any item nudged inside the topic-cooldown window."""
+    """Topics (Unicode-normalized) with any item nudged inside the cooldown window."""
     ensure_tables(conn)
     cutoff = now - TOPIC_COOLDOWN_DAYS * 86400
     try:
         rows = conn.execute(
-            "SELECT DISTINCT lower(topic) FROM items"
+            "SELECT DISTINCT topic FROM items"
             " WHERE last_nudged_at >= ? AND topic != ''",
             (cutoff,),
         ).fetchall()
     except sqlite3.Error:  # noqa: BLE001 - cooldown is best-effort, never block the gate
         return []
-    return [str(r[0]) for r in rows]
+    seen: set[str] = set()
+    topics: List[str] = []
+    for (raw_topic,) in rows:
+        normalized = str(raw_topic or "").strip().lower()
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            topics.append(normalized)
+    return topics
+
+
+class OpenItemSelector:
+    """Single owner for open-item gate eligibility and per-topic deduplication.
+
+    Eligibility (unsnoozed, and either not on topic cooldown or genuinely due
+    today/overdue) is evaluated *before* recording `seen_topics`, so a newer
+    ineligible row (snoozed or cooldown-blocked) never hides an older eligible
+    row on the same topic, and cooldown-blocked topics never consume slots in
+    the bounded candidate pool.
+    """
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        now_dt: Any,
+        *,
+        now: Optional[float] = None,
+    ) -> None:
+        self.now = time.time() if now is None else now
+        self.today_date, self.local_tz = _to_local_date_and_tz(now_dt)
+        self.nudged_topics = _recently_nudged_topics(conn, self.now)
+        self.seen_topics: set[str] = set()
+
+    def is_eligible(self, item: Dict[str, Any]) -> bool:
+        if float(item.get("snooze_until") or 0) > self.now:
+            return False
+        topic_key = item_topic_key(item)
+        if topic_key and self.nudged_topics and any(
+            _topic_cooldown_match(topic_key, nudged) for nudged in self.nudged_topics
+        ):
+            due_date = _parse_due_date(item.get("due"), local_tz=self.local_tz)
+            if not (
+                self.today_date is not None
+                and due_date is not None
+                and due_date <= self.today_date
+            ):
+                return False
+        return True
+
+    def accept(self, item: Dict[str, Any]) -> bool:
+        """Return True if `item` is eligible and its topic has not yet been taken."""
+        if not self.is_eligible(item):
+            return False
+        topic_key = item_topic_key(item)
+        if topic_key:
+            if topic_key in self.seen_topics:
+                return False
+            self.seen_topics.add(topic_key)
+        return True
+
+    def select(self, items: Iterable[Dict[str, Any]], limit: int):
+        return islice((item for item in items if self.accept(item)), limit)
 
 
 def _feedback_summary(conn: sqlite3.Connection) -> str:
@@ -680,9 +944,10 @@ def _compose_with_jev(context: dict, min_score: int, decide, write) -> GateDecis
 def choose_and_compose(
     conn: sqlite3.Connection,
     hermes_home: Path,
-    open_items: List[Dict[str, Any]],
+    open_items: Iterable[Dict[str, Any]],
     now_dt: Any,
     *,
+    open_item_limit: int = 14,
     min_score: int = DEFAULT_MIN_SCORE,
     serendipity_enabled: bool = True,
     vault_path: Optional[str] = None,
@@ -696,32 +961,11 @@ def choose_and_compose(
     now = time.time()
     seen = _seen_keys(conn, now)
 
-    nudged_topics = _recently_nudged_topics(conn, now)
-    today_str = now_dt.strftime("%Y-%m-%d") if hasattr(now_dt, "strftime") else str(now_dt)[:10]
+    selector = OpenItemSelector(conn, now_dt, now=now)
+    nudged_topics = selector.nudged_topics
 
     candidates: List[Dict[str, Any]] = []
-    seen_topics: set[str] = set()
-    for item in open_items:
-        if float(item.get("snooze_until") or 0) > now:
-            continue
-        topic_key = str(item.get("topic") or "").strip().lower()
-        # One candidate per topic (extraction often duplicates the same topic
-        # across sessions); items arrive newest-first.
-        if topic_key:
-            if topic_key in seen_topics:
-                continue
-            seen_topics.add(topic_key)
-        # Topic cooldown: don't re-nudge a theme that was already sent recently.
-        # Only the same / genuinely equivalent topic cools down (see
-        # _topic_cooldown_match) -- a single shared domain word must not block
-        # distinct subtopics like "hawaii trip" vs "hawaii food". A genuinely
-        # due-today/overdue item still passes.
-        due = str(item.get("due") or "")[:10]
-        if topic_key and nudged_topics and any(
-            _topic_cooldown_match(topic_key, nudged) for nudged in nudged_topics
-        ):
-            if not (due and due <= today_str):
-                continue
+    for item in selector.select(open_items, min(open_item_limit, 14)):
         candidates.append({
             "type": f"item:{item['kind']}",
             "item_id": item["id"],
