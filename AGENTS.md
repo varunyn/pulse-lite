@@ -86,6 +86,14 @@ When developing inside a Dockerized Hermes deployment (where `./.hermes/` is bin
    ```
 4. Restart `hermes` (`docker compose restart hermes`) when gateway-loaded plugin code changes.
 
+## Releases
+
+Never tag or create releases by hand. A release is a `plugin.yaml` version bump
+plus a matching, non-empty `## [x.y.z] - YYYY-MM-DD` section in `CHANGELOG.md`
+in the same PR; `.github/workflows/release.yml` tags `v<version>` and publishes
+the release on merge to `main`. Check a section locally with
+`python3 .github/scripts/release_notes.py notes`.
+
 ## Keep This Repo Generic (No Env-Specific Integrations)
 
 `hermes-pulse-lite` is a **shareable, public plugin repository**. Keep all committed code generic to standard Hermes deployments (ended sessions, `state.db`, Mnemosyne, and optional Markdown vault via `HERMES_VAULT_DIR`).
