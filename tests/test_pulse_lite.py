@@ -498,6 +498,53 @@ class TestJevGate(unittest.TestCase):
             )
         self.assertEqual(self.prompts, [])
 
+    def test_suppressed_level_1_is_ineligible_at_min_score_1(self):
+        # Unanimous suppression (score 1) and mixed distributions where eligible
+        # bins (< 0.65) only reach the send probability by counting level 0 must
+        # stay silent without calling the writer.
+        for p in (
+            {"0": 1.0},
+            {"0": 0.5, "1": 0.5},
+            {"0": 0.4, "1": 0.3, "2": 0.3},
+        ):
+            with self.subTest(p=p):
+                self.prompts.clear()
+                answers = {
+                    "quality_0": {"p": p},
+                    "quality_1": {"p": {"0": 1.0}},
+                }
+                decision = serendipity._compose_with_jev(
+                    self.context, 1,
+                    lambda *_: {"action": "rank", "answers": answers},
+                    self.write,
+                )
+                self.assertEqual(decision, {
+                    "send": False,
+                    "score": 1,
+                    "chosen_index": -1,
+                    "reason": "No candidate cleared the JEV send threshold.",
+                    "message": "",
+                })
+                self.assertEqual(self.prompts, [])
+
+    def test_low_floor_allows_real_qualifying_ratings_and_ranks_mixed_distributions(self):
+        # Mixed distribution with >= 0.65 in eligible bins (excluding score 1)
+        # qualifies at min_score=1, and candidate with ineligible 0.50 mass on
+        # score 10 cannot beat a genuinely eligible candidate.
+        answers = {
+            "quality_0": {"p": {"0": 0.5, "5": 0.5}},
+            "quality_1": {"p": {"0": 0.34, "1": 0.36, "2": 0.30}},
+            "support_1": {"choice": "signal_0", "confidence": 0.9},
+        }
+        decision = serendipity._compose_with_jev(
+            self.context, 1,
+            lambda *_: {"action": "rank", "answers": answers},
+            self.write,
+        )
+        self.assertTrue(decision["send"])
+        self.assertEqual(decision["chosen_index"], 1)
+        self.assertEqual(decision["score"], 6)
+        self.assertEqual(len(self.prompts), 1)
 
 class TestGateFailures(PulseLiteTestCase):
     def test_invalid_decisions_keep_scheduled_delivery_silent(self):
@@ -1249,7 +1296,7 @@ class TestIssue1Fixes(PulseLiteTestCase):
         self.assertEqual([r[1] for r in self._item_rows()],
                          ["passport", "dentist"])
 
-    def test_same_evidence_other_session_is_duplicate(self):
+    def test_same_evidence_in_separate_sessions_keeps_both_items(self):
         msgs = [
             {"role": "user", "content": "I am curious about the Rustich Immich client post."},
             {"role": "assistant", "content": "Interesting satire."},
@@ -1262,19 +1309,19 @@ class TestIssue1Fixes(PulseLiteTestCase):
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["duplicates_skipped"], 0)
 
-        # Same evidence, paraphrased topic/text, different session.
+        # The new session owns its own copy, even when the text is identical.
         scanner.export_messages = lambda _sid, m=msgs: (list(m), True)
         aux = types.ModuleType("agent.auxiliary_client")
         aux.call_llm = lambda **_kw: {"choices": [{"message": {"content": json.dumps(
-            {"items": [{"kind": "curiosity", "topic": "immich client",
-                        "text": "The user is curious about the Immich client.",
+            {"items": [{"kind": "curiosity", "topic": "rustich client",
+                        "text": "The user is curious about Rustich.",
                         "evidence": ev, "due": None, "explicit": False}]})}}]}
         with patch.dict(sys.modules, {"agent": types.ModuleType("agent"),
                                       "agent.auxiliary_client": aux}):
             res2 = scanner.scan_session("s-other")
         self.assertEqual(res2["status"], "ok")
-        self.assertEqual(res2["duplicates_skipped"], 1)
-        self.assertEqual(len(self._item_rows()), 1)
+        self.assertEqual(res2["duplicates_skipped"], 0)
+        self.assertEqual(len(self._item_rows()), 2)
 
     def test_within_batch_duplicates_insert_once(self):
         msgs = [
@@ -1287,7 +1334,7 @@ class TestIssue1Fixes(PulseLiteTestCase):
              "text": "Reminder for the SVG.", "evidence": ev,
              "due": None, "explicit": True},
             {"kind": "commitment", "topic": "baby svg",
-             "text": "Use the SVG on the baby site.", "evidence": ev,
+             "text": "Reminder for the  svg.", "evidence": ev,
              "due": None, "explicit": True},
         ]
         res, _ = self._stub_scan(msgs, payload)
@@ -1616,6 +1663,44 @@ class TestTickLedgerObservability(PulseLiteTestCase):
         decision7 = serendipity._compose_with_jev(context, 7, decide, write)
         self.assertFalse(decision7["send"])
         self.assertEqual(prompts, [])
+
+    def test_jev_unanimous_suppression_at_min_score_1_matches_combined_silence(self):
+        (Path(self.tmp) / "config.yaml").write_text(
+            "plugins:\n  entries:\n    pulse-lite:\n      settings:\n        jev_gate_enabled: true\n",
+            encoding="utf-8",
+        )
+        fake_writer = FakeAux("unexpected writer call")
+        fake_writer.install()
+        conn = scanner.connect()
+        try:
+            with patch.object(
+                serendipity, "_jev_decider",
+                return_value=lambda *_: {"action": "rank", "answers": {"quality_0": {"p": {"0": 1.0}}}},
+            ):
+                jev_silent = serendipity.choose_and_compose(
+                    conn, Path(self.tmp), [make_item(42, "noisy topic")], NOW_DT,
+                    min_score=1, serendipity_enabled=False,
+                )
+            self.assertEqual(fake_writer.calls, [])
+
+            (Path(self.tmp) / "config.yaml").write_text("", encoding="utf-8")
+            FakeAux({
+                "send": False, "score": 1, "chosen_index": -1,
+                "reason": "suppressed by feedback", "message": "",
+            }).install()
+            combined_silent = serendipity.choose_and_compose(
+                conn, Path(self.tmp), [make_item(42, "noisy topic")], NOW_DT,
+                min_score=1, serendipity_enabled=False,
+            )
+        finally:
+            conn.close()
+
+        self.assertEqual(set(jev_silent), set(combined_silent))
+        self.assertEqual(jev_silent["status"], "gated_silent")
+        self.assertEqual(jev_silent["score"], 1)
+        self.assertEqual(jev_silent["candidate_count"], 1)
+        self.assertEqual(jev_silent["candidate"], combined_silent["candidate"])
+        self.assertEqual(jev_silent["detail"], "decision gate held back (score 1/1)")
 
     def test_gate_prompt_bands_follow_min_score(self):
         prompt5 = serendipity.gate_prompt(5)

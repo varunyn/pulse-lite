@@ -111,6 +111,30 @@ def _cfg_string_list(key: str) -> Optional[list[str]]:
 
 
 def _do_nudge(limit: int = 3) -> Dict[str, Any]:
+    """Compose/inject a nudge and record one ledger event (source='nudge').
+
+    Best-effort observability, mirroring scanner.tick()'s wrapper: the
+    ledger must never change the outcome.
+    """
+    try:
+        result = _do_nudge_impl(limit=limit)
+    except Exception as exc:  # noqa: BLE001 - record, then preserve behaviour
+        try:
+            from . import scanner
+            scanner.record_tick_event(
+                {"status": "error", "detail": str(exc)[:500]}, source="nudge")
+        except Exception:  # noqa: BLE001
+            logger.warning("pulse-lite: failed to record nudge event", exc_info=True)
+        raise
+    try:
+        from . import scanner
+        scanner.record_tick_event(result, source="nudge")
+    except Exception:  # noqa: BLE001
+        logger.warning("pulse-lite: failed to record nudge event", exc_info=True)
+    return result
+
+
+def _do_nudge_impl(limit: int = 3) -> Dict[str, Any]:
     """Compose the organic nudge and inject it into the home chat (path A)."""
     from . import scanner, serendipity
     digest = scanner.build_digest(
@@ -122,30 +146,50 @@ def _do_nudge(limit: int = 3) -> Dict[str, Any]:
         vault_include_paths=_cfg_string_list("vault_include_paths"),
     )
     if digest.get("status") in ("empty", "gated_silent"):
-        return {"status": "empty", "detail": digest.get("detail") or "nothing worth interrupting for"}
+        return {"status": "empty",
+                "detail": digest.get("detail") or "nothing worth interrupting for",
+                "score": digest.get("score"), "reason": digest.get("reason") or "",
+                "candidate_count": digest.get("candidate_count") or 0,
+                "candidate": digest.get("candidate") or ""}
+    if digest.get("status") != "ok":
+        return {"status": "empty",
+                "detail": digest.get("detail") or "no approved nudge",
+                "score": digest.get("score"), "reason": digest.get("reason") or "",
+                "candidate_count": digest.get("candidate_count") or 0,
+                "candidate": digest.get("candidate") or ""}
+    meta = {
+        "item_ids": digest.get("item_ids") or [],
+        "score": digest.get("score"),
+        "reason": digest.get("reason") or "",
+        "candidate_count": digest.get("candidate_count") or 0,
+        "candidate": digest.get("candidate") or "",
+        "message": digest.get("text") or "",
+    }
     home = scanner.get_home()
     if not home:
         return {"status": "no_home",
                 "detail": "run /pulselite home in the chat first",
-                "digest": digest["text"]}
+                "digest": digest["text"], **meta}
     if _CTX is None:
-        return {"status": "no_ctx", "digest": digest["text"]}
+        return {"status": "no_ctx", "detail": "no gateway context",
+                "digest": digest["text"], **meta}
     try:
         injector = _make_injector()
         outcome = injector(digest["text"]) if injector else scanner.InjectionOutcome.UNAVAILABLE
     except Exception as exc:  # noqa: BLE001
         logger.exception("pulse-lite: inject failed")
-        return {"status": "error", "detail": str(exc)[:200], "digest": digest["text"]}
+        return {"status": "error", "detail": str(exc)[:200],
+                "digest": digest["text"], **meta}
     if outcome is scanner.InjectionOutcome.UNVERIFIED:
-        return {"status": "deferred", "detail": scanner.INJECTION_UNVERIFIED_DETAIL}
+        return {"status": "deferred", "detail": scanner.INJECTION_UNVERIFIED_DETAIL, **meta}
     if not outcome:
         if outcome is scanner.InjectionOutcome.PERMISSION_DENIED:
             return {"status": "permission_denied",
                     "detail": scanner.INJECTION_PERMISSION_DETAIL,
-                    "digest": digest["text"]}
+                    "digest": digest["text"], **meta}
         return {"status": "not_live",
-                "detail": "home chat has no live session; fall back to Bot Chat",
-                "digest": digest["text"]}
+                "detail": "home chat has no live session; not delivered",
+                "digest": digest["text"], **meta}
     scanner.mark_delivered(digest.get("item_ids") or [])
     if digest.get("signal_key"):
         try:
@@ -157,7 +201,8 @@ def _do_nudge(limit: int = 3) -> Dict[str, Any]:
                 conn.close()
         except Exception:  # noqa: BLE001
             pass
-    return {"status": "delivered", "count": digest["count"], "item_ids": digest.get("item_ids") or []}
+    return {"status": "delivered", "count": digest["count"],
+            "text": digest.get("text") or "", **meta}
 
 
 def _nudge_tool(args: Dict[str, Any] = None) -> str:
@@ -522,6 +567,12 @@ def _setup_cli(subparser) -> None:
     tick_p.add_argument("--limit", type=int, default=3)
     tick_p.add_argument("--emit", action="store_true")
     tick_p.add_argument("--json", action="store_true")
+    funnel_p = subs.add_parser("funnel", help="Aggregate recent tick outcomes (why ticks were silent or sent)")
+    funnel_p.add_argument("--hours", type=int, default=24)
+    funnel_p.add_argument("--json", action="store_true")
+    feedback_p = subs.add_parser("feedback", help="User verdicts on past ticks (worth_it / good_silent / ...), joined with what was sent or considered — eval export")
+    feedback_p.add_argument("--limit", type=int, default=50)
+    feedback_p.add_argument("--json", action="store_true")
     subparser.set_defaults(func=_handle_cli)
 
 
@@ -602,6 +653,17 @@ def _handle_cli(args) -> None:
                          vault_path=_cfg_str("vault_path"),
                          vault_include_paths=_cfg_string_list("vault_include_paths"),
                          inject=None), default=str) + "\n")
+        return
+    if cmd == "funnel":
+        sys.stdout.write(json.dumps(
+            scanner.funnel(hours=int(getattr(args, "hours", 24) or 24)),
+            default=str) + "\n")
+        return
+    if cmd == "feedback":
+        sys.stdout.write(json.dumps(
+            {"feedback": scanner.tick_feedback_list(
+                limit=int(getattr(args, "limit", 50) or 50))},
+            default=str) + "\n")
         return
     payload = scanner.status(permission_allowed=_effective_injection_allowed(_CTX))
     sys.stdout.write(json.dumps(payload) + "\n")

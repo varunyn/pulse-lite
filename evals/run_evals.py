@@ -51,8 +51,9 @@ def _norm(text: str) -> str:
 
 
 def _eval_extraction_case(case: Dict[str, Any], scanner: Any, call_llm: Any) -> Dict[str, Any]:
-    transcript = scanner._transcript(case["messages"], 24000)
-    prompt = scanner.PROMPT + f"\n<<<chat EVAL\n{transcript}\nchat EVAL>>>\n"
+    messages = case["messages"]
+    transcript = scanner._transcript(messages, scanner.TRANSCRIPT_CHARS)
+    prompt = scanner._scan_prompt(messages, transcript)
     t0 = time.time()
     resp = call_llm(task="compression", messages=[{"role": "user", "content": prompt}])
     latency_ms = int((time.time() - t0) * 1000)

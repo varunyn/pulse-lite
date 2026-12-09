@@ -31,8 +31,9 @@ DEFAULT_MIN_SCORE = 7
 TOPIC_COOLDOWN_DAYS = 7
 SIGNAL_COOLDOWN_DAYS = 21
 JEV_SEND_PROBABILITY = 0.65
+JEV_SUPPRESSED_SCORE = 1
 JEV_RUBRIC = {
-    1: "Suppressed by negative feedback or recent duplicate, routine noise, or no real hook.",
+    JEV_SUPPRESSED_SCORE: "Suppressed by negative feedback or recent duplicate, routine noise, or no real hook.",
     6: "Borderline: mildly relevant, but stale, weak timing, or no reason to interrupt now.",
     7: "Warm check-in: concrete, low-pressure follow-up on an open interest with natural timing.",
     8: "Strong send: a direct connection to a fresh signal, or a concrete explicit commitment due soon, today, or actionable and overdue.",
@@ -533,12 +534,11 @@ def record_feedback(
     topic: str = "",
     kind: str = "",
 ) -> None:
-    ensure_tables(conn)
+    """Record feedback in the caller's item transaction."""
     conn.execute(
         "INSERT INTO feedback(item_id, topic, kind, vote, created_at) VALUES(?, ?, ?, ?, ?)",
         (item_id, topic.strip().lower(), kind.strip().lower(), vote, time.time()),
     )
-    conn.commit()
 
 
 def _seen_keys(conn: sqlite3.Connection, now: float) -> set[str]:
@@ -900,16 +900,18 @@ def _compose_with_jev(context: dict, min_score: int, decide, write) -> GateDecis
     answers = result["answers"]
     scores = list(JEV_RUBRIC)
     eligible = []
-    # Respect the configured floor (clamped to the 1-10 rubric), including
-    # values below DEFAULT_MIN_SCORE; never silently raise it.
     try:
         threshold = max(1, min(10, int(min_score)))
     except (TypeError, ValueError):
         threshold = DEFAULT_MIN_SCORE
     for index in range(len(candidates)):
         probabilities = answers[f"quality_{index}"]["p"]
-        passing = [(score, probabilities.get(str(level), 0.0))
-                   for level, score in enumerate(scores) if score >= threshold]
+        # Suppression is ineligible even when the configured floor is 1.
+        passing = [
+            (score, probabilities.get(str(level), 0.0))
+            for level, score in enumerate(scores)
+            if score >= threshold and score != JEV_SUPPRESSED_SCORE
+        ]
         if sum(probability for _, probability in passing) >= JEV_SEND_PROBABILITY:
             score = max(passing, key=lambda level: level[1])[0]
             expected = sum(score * probabilities.get(str(level), 0.0)

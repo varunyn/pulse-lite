@@ -12,13 +12,13 @@ Most proactive agent plugins act like a todo-list cron job (`1. [promise] ...`).
    - `promise` (Hermes will do)
    - `watch` (tell me when X changes)
    - `curiosity` (topics, books, tools, shows, or open questions the user cared about)
-   along with a short `topic` tag and verbatim `evidence` quote.
+   along with a short `topic` tag and verbatim `evidence` quote. When the same session ends again, the scan reads new messages and checks whether they resolve any of the 20 most recent active follow-ups tracked for that session.
 3. **Serendipity & decision gate (`serendipity.py`)** — Combines open items with:
    - Dormant **Mnemosyne** memories (`MNEMOSYNE_URL` HTTP API or read-only `mnemosyne.db` fallback)
    - Older non-cron **session titles** from `state.db`
    - Recent **Obsidian Vault** signals (Markdown notes in your configured `vault_path`, optionally scoped with `vault_include_paths`)
    
-   One auxiliary-LLM gate scores candidates on timeliness, novelty, and user feedback (`liked` / `meh` / `snooze`), returning `send: false` (silence) unless it clears `min_score` (default `7/10`). When it does speak, it writes a single natural, grounded message.
+   One auxiliary-LLM gate scores candidates on timeliness, novelty, and user feedback (`liked` / `meh` / `snooze`), returning `send: false` (silence) unless it clears `min_score` (default `7/10`, honoured as configured across `1–10` in both the combined gate and the optional JEV gate). When it does speak, it writes a single natural, grounded message.
 4. **Quiet-hours & daily cap** — Never delivers during quiet hours (`22:00–07:00 America/Chicago`), enforces up to `max_nudges_per_day` (default `5`) nudges per day per channel (home chat and fallback) spaced via `spontaneous_jitter` (`08:30–20:30`), and still scans dirty sessions even after today's delivery cap is spent.
 
 ## Installation
@@ -61,7 +61,7 @@ Set `allow_gateway_injection: true` under `plugins.entries.pulse-lite` (required
 | --- | --- | --- |
 | `enabled` | `true` | Master switch for `on_session_end` dirty marking |
 | `transcript_chars` | `24000` | Max tail characters read per session scan |
-| `min_score` | `7` | Minimum decision-gate score (`1–10`) required to send |
+| `min_score` | `7` | Minimum decision-gate score (`1–10`, clamped). Both gates honor values below `7`. JEV's suppression rating never counts toward eligibility. |
 | `max_nudges_per_day` | `5` | Max nudges per day per channel |
 | `spontaneous_jitter` | `true` | Pick a random daily time window (`08:30–20:30`) before running the decision gate |
 | `jev_gate_enabled` | `false` | Use the profile's installed `hermes-jev` plugin to choose a candidate. The existing auxiliary model writes only when JEV finds a candidate worth sending. |
@@ -88,8 +88,27 @@ Environment variables (optional):
   - `/pulselite done <id>` — close an item
   - `/pulselite snooze <id> [days]` — snooze an item (default 3 days)
   - `/pulselite liked [topic]` / `/pulselite meh [topic]` — steer future gate scoring
-- **CLI**: `hermes [-p <profile>] pulse-lite status|scan|items|home|digest|nudge-now|done|tick [--json]`
+- **CLI**: `hermes [-p <profile>] pulse-lite status|scan|items|home|digest|nudge-now|done|tick|funnel|feedback [--json]`
 - **Agent tools**: `pulselite_nudge`, `pulselite_tick`
+
+### Diagnosing silent ticks (`funnel`)
+
+Every `tick()` and manual nudge records one best-effort row in the `tick_events` ledger. It captures the outcome, delivery channel if applicable, gate score and reason, candidates considered, sessions scanned, and items found. Regular events are retained for 30 days. Events with a verdict remain available for feedback export.
+
+```bash
+hermes pulse-lite funnel --hours 72 --json
+```
+
+`funnel` aggregates the window: totals by status, silence breakdowns by detail/reason for `empty`/`quiet`/`capped`/`gated_silent` outcomes, gate-score summary (count/min/max/last/histogram), delivered/pushed/not_live totals, and the 20 most recent events.
+
+## Dashboard
+
+`dashboard.py` shows recent tick outcomes, gate scores, delivery limits, and tracked items from each profile's database. Done, Snooze, Meh, and Liked use the deployed plugin's own actions. Recent activity identifies confirmed sends and fallback handoffs. You can leave a verdict and optional note, then export labeled examples with `hermes pulse-lite feedback --json`.
+
+```bash
+python3 dashboard.py --home ~/.hermes --port 8799   # http://127.0.0.1:8799
+python3 dashboard.py --snapshot dash.html           # static page, data embedded
+```
 
 ## Evals (with Langfuse)
 

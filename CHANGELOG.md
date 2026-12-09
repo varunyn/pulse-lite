@@ -21,13 +21,19 @@ codebase and are listed here so the history stays in one place.
   daily-origin memory repeatedly surfaced as a candidate in the hawaii
   profile.
 
-### Work in progress (not yet committed)
+- **Local dashboard** (`dashboard.py`): view each profile's tick outcomes,
+  silence reasons, gate scores, and delivery limits. Manage tracked items
+  and export per-tick verdicts as labeled eval data.
 
-- Local dashboard (`dashboard.py`, uncommitted): dependency-free web page
-  over every profile's `pulse-lite.db` — tick ledger/funnel outcomes,
-  silence reasons, gate scores, caps, jitter, open items with
-  Done/Snooze/Meh/Liked actions, and per-tick verdicts exportable as
-  labeled eval data.
+### Fixed
+
+- Incremental scans reconcile existing follow-ups when a later exchange
+  in the same session completes or cancels them. Different reminders can
+  share the same evidence wording.
+- Dashboard actions report failed writes, and tick history distinguishes
+  confirmed sends from fallback handoffs. Labeled events remain available
+  for feedback export after routine pruning.
+- JEV keeps suppressed candidates silent at every configured score threshold.
 
 ## [0.3.3] - 2026-12-08
 
