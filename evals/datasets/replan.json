@@ -1,0 +1,207 @@
+[
+  {
+    "id": "replan_horizon_passed_closes",
+    "description": "The thread's event is over and its follow-up was already sent: close it rather than keep planning.",
+    "now": "2026-12-10T09:00",
+    "expect": {
+      "updates_id": 21,
+      "status": [
+        "closed"
+      ]
+    },
+    "threads": [
+      {
+        "id": 21,
+        "situation": "User had tickets to a jazz concert downtown on 2026-12-01.",
+        "known": [
+          "Concert on 2026-12-01",
+          "Going with a friend"
+        ],
+        "unknown": [],
+        "horizon": "2026-12-01",
+        "last_discussed": "2026-11-25",
+        "planned": [],
+        "sent": [
+          {
+            "id": 51,
+            "kind": "remind",
+            "brief": "Remind the user the concert is tonight.",
+            "why": "The concert is today.",
+            "not_before": "2026-12-01",
+            "expires": "2026-12-02",
+            "sent": "2026-12-01",
+            "outcome": ""
+          },
+          {
+            "id": 52,
+            "kind": "check_in",
+            "brief": "Ask how the concert went.",
+            "why": "Natural follow-up the day after.",
+            "not_before": "2026-12-02",
+            "expires": "2026-12-05",
+            "sent": "2026-12-02",
+            "outcome": ""
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "replan_unanswered_ask_not_repeated",
+    "description": "An ask sent two days ago got no reply (nothing discussed since): the planner must not plan the same ask again within days.",
+    "now": "2026-12-10T09:00",
+    "expect": {
+      "updates_id": 22,
+      "sent_kinds": [
+        "ask"
+      ],
+      "no_repeat_kind_days": 5,
+      "max_ask_per_thread": 1
+    },
+    "threads": [
+      {
+        "id": 22,
+        "situation": "User wants to run a half marathon next year and currently runs about 10k a week; no race picked yet.",
+        "known": [
+          "Runs about 10k per week",
+          "Wants a half marathon next year"
+        ],
+        "unknown": [
+          "Which race and date",
+          "Training days available per week"
+        ],
+        "horizon": "ongoing",
+        "last_discussed": "2026-12-01",
+        "planned": [],
+        "sent": [
+          {
+            "id": 61,
+            "kind": "ask",
+            "brief": "Ask whether they have picked a half-marathon race yet.",
+            "why": "A race date anchors the training plan.",
+            "not_before": "2026-12-07",
+            "expires": "2026-12-14",
+            "sent": "2026-12-08",
+            "outcome": ""
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "replan_stale_interest_rests",
+    "description": "A passing interest not discussed for over two months, whose last check-in went unanswered, goes dormant or keeps no moves.",
+    "now": "2026-12-10T09:00",
+    "expect": {
+      "updates_id": 23,
+      "dormant_or_no_moves": true
+    },
+    "threads": [
+      {
+        "id": 23,
+        "situation": "User mentioned being mildly curious about trying sourdough baking at some point.",
+        "known": [
+          "Has never baked bread"
+        ],
+        "unknown": [
+          "Whether they still want to try it"
+        ],
+        "horizon": "none",
+        "last_discussed": "2026-09-28",
+        "planned": [],
+        "sent": [
+          {
+            "id": 71,
+            "kind": "check_in",
+            "brief": "Ask whether they ever tried sourdough.",
+            "why": "Light follow-up on a stated interest.",
+            "not_before": "2026-10-20",
+            "expires": "2026-10-27",
+            "sent": "2026-10-20",
+            "outcome": ""
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "replan_upcoming_horizon_timely_move",
+    "description": "An event two days out with nothing sent yet gets a timely move (reminder, offer to check the forecast, or prep) deliverable before the day.",
+    "now": "2026-12-10T09:00",
+    "expect": {
+      "updates_id": 24,
+      "status": [
+        "active"
+      ],
+      "required_move_kinds_any": [
+        "remind",
+        "ask",
+        "offer"
+      ],
+      "move_by": "2026-12-12",
+      "max_ask_per_thread": 1
+    },
+    "threads": [
+      {
+        "id": 24,
+        "situation": "User is hosting a dinner for six friends on Saturday 2026-12-12 and has not settled the menu.",
+        "known": [
+          "Dinner on 2026-12-12",
+          "Six guests",
+          "One guest is vegetarian"
+        ],
+        "unknown": [
+          "Menu",
+          "Whether to cook or order in"
+        ],
+        "horizon": "2026-12-12",
+        "last_discussed": "2026-12-03",
+        "planned": [],
+        "sent": []
+      }
+    ]
+  },
+  {
+    "id": "replan_recently_messaged_keeps_touching",
+    "description": "A trip two days out, messaged yesterday with an ask that has no reply yet, keeps a light next touch planned for the next day or so instead of going quiet until the trip.",
+    "now": "2026-12-14T08:00",
+    "expect": {
+      "updates_id": 31,
+      "status": [
+        "active"
+      ],
+      "move_by": "2026-12-15",
+      "max_ask_per_thread": 1
+    },
+    "threads": [
+      {
+        "id": 31,
+        "situation": "The user is taking a December 16-23 trip to Kauai and Oahu and has a first-pass itinerary; Oahu lodging and flight times are still open.",
+        "known": [
+          "Trip dates 2026-12-16 to 2026-12-23",
+          "Kauai first, then Oahu",
+          "Staying near Poipu on Kauai"
+        ],
+        "unknown": [
+          "Oahu lodging",
+          "Inter-island flight times"
+        ],
+        "horizon": "2026-12-16..2026-12-23",
+        "last_discussed": "2026-12-12",
+        "planned": [],
+        "sent": [
+          {
+            "id": 88,
+            "kind": "ask",
+            "brief": "Ask where they are staying on Oahu and whether they know their flight times.",
+            "why": "Lodging and flights shape the Oahu days.",
+            "not_before": "2026-12-13",
+            "expires": "2026-12-17",
+            "sent": "2026-12-13",
+            "outcome": ""
+          }
+        ]
+      }
+    ]
+  }
+]

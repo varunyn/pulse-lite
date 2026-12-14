@@ -3,12 +3,13 @@
 A tick (scheduled pass):
 
 1. quiet hours → `quiet`
-2. retention sweep, then scan up to `MAX_SCAN_PER_TICK` queued sessions.
-   Scanning happens before any delivery gate, so the queue never backs up.
+2. retention and thread sweep, then scan up to `MAX_SCAN_PER_TICK` queued
+   sessions and re-plan one batch of threads past their `review_at`. Both
+   happen before any delivery gate, so neither ever backs up.
 3. pacing: daily home cap → `capped`; spontaneous window → `empty`
 4. delivery precondition: no home chat → `no_home`; no injector and no Bot
    Chat fallback → `deferred` (both before spending a gate call)
-5. compose through the decision gate → `empty` when it holds back
+5. compose a due move through the decision gate → `empty` when it holds back
 6. deliver: home chat, else phone push, else the Bot Chat handoff
    (`not_live` + `digest`), else `deferred`.
 
@@ -22,7 +23,7 @@ import logging
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from . import clock, extraction, gate, host, items, ledger, pacing, paths, signals, store
+from . import clock, gate, host, ledger, pacing, paths, planner, scan_queue, store, threads
 from .config import Settings
 from .host import InjectionOutcome
 
@@ -48,23 +49,20 @@ def _write(op: Callable[[Any], Any]) -> Any:
 
 # ── composing ─────────────────────────────────────────────────────────────────
 
-_META_KEYS = ("item_ids", "score", "reason", "candidate_count", "message", "candidate")
+def compose(settings: Settings, *, now_dt=None) -> Result:
+    """Gate one message from the due moves.
 
-
-def compose(settings: Settings, *, now_dt=None, limit: int = 8) -> Result:
-    """Gate one organic nudge from the open items and serendipity signals.
-
-    Returns status ok (`text`, `item_ids`, `signal_key`, `count`) or
+    Returns status ok (`text`, `move_id`, `thread_id`, `count`) or
     gated_silent / empty with a `detail`; always the candidate metadata.
     """
     now_dt = now_dt or clock.now()
     try:
         with store.opened() as conn:
             result = gate.choose_and_compose(
-                conn, paths.home(), items.iter_items("open"), now_dt,
-                open_item_limit=max(limit, 8),
+                conn, paths.home(), now_dt,
                 min_score=settings.min_score,
                 serendipity_enabled=settings.serendipity_enabled,
+                memory_source=settings.memory_source,
                 vault_path=settings.vault_path,
                 vault_include_paths=settings.vault_scope,
                 jev_enabled=settings.jev_gate_enabled,
@@ -81,9 +79,9 @@ def compose(settings: Settings, *, now_dt=None, limit: int = 8) -> Result:
         "candidate": result.get("candidate") or "",
     }
     if status == "ok":
-        digest["item_ids"] = result.get("item_ids") or []
-        digest["count"] = len(digest["item_ids"]) or 1
-        digest["signal_key"] = result.get("signal_key") or ""
+        digest["move_id"] = result["move_id"]
+        digest["thread_id"] = result["thread_id"]
+        digest["count"] = 1
     else:
         digest["detail"] = result.get("detail") or (
             "nothing worth interrupting for" if status in ("gated_silent", "empty")
@@ -94,7 +92,8 @@ def compose(settings: Settings, *, now_dt=None, limit: int = 8) -> Result:
 def _meta(digest: Result) -> Result:
     """What the ledger and callers learn about a composed nudge."""
     return {
-        "item_ids": digest.get("item_ids") or [],
+        "move_id": digest.get("move_id"),
+        "thread_id": digest.get("thread_id"),
         "score": digest.get("score"),
         "reason": digest.get("reason") or "",
         "candidate_count": digest.get("candidate_count") or 0,
@@ -111,12 +110,11 @@ def _held_back(digest: Result) -> Result:
 
 # ── delivery ──────────────────────────────────────────────────────────────────
 
-def _record_sent(digest: Result, *, home: bool, push_back_window_at=None) -> None:
+def _record_sent(digest: Result, *, push_back_window_at=None) -> None:
     """Bookkeeping after a send. The message already went out, so a failure
     here is logged and never changes the outcome."""
     def op(conn):
-        items.mark_nudged(conn, digest.get("item_ids") or [], home=home)
-        signals.mark_seen(conn, digest.get("signal_key") or "")
+        threads.mark_sent(conn, digest["move_id"], now=time.time())
         if push_back_window_at is not None:
             pacing.push_back_window(conn, push_back_window_at)
     try:
@@ -155,7 +153,7 @@ def _deliver(settings: Settings, digest: Result, now_dt, inject: host.Injector,
         return {"status": "deferred", "detail": host.INJECTION_UNVERIFIED_DETAIL,
                 "channel": ledger.UNVERIFIED, **meta}
     if outcome:
-        _record_sent(digest, home=True, push_back_window_at=window)
+        _record_sent(digest, push_back_window_at=window)
         return {"status": "delivered", "count": digest["count"], "channel": ledger.HOME, **meta}
     _write(lambda conn: pacing.release(conn, day))
 
@@ -164,7 +162,7 @@ def _deliver(settings: Settings, digest: Result, now_dt, inject: host.Injector,
         if not _write(lambda conn: pacing.reserve(conn, fb_key, cap)):
             return {"status": "capped", "detail": f"daily fallback cap reached ({day})", **meta}
         if _try_push(push_send, text):
-            _record_sent(digest, home=False, push_back_window_at=window)
+            _record_sent(digest, push_back_window_at=window)
             return {"status": "pushed", "count": digest["count"], "channel": ledger.PUSH, **meta}
         _write(lambda conn: pacing.release(conn, fb_key))
 
@@ -176,7 +174,7 @@ def _deliver(settings: Settings, digest: Result, now_dt, inject: host.Injector,
                 **meta, **diagnostic}
     if not _write(lambda conn: pacing.reserve(conn, fb_key, cap)):
         return {"status": "capped", "detail": f"daily fallback cap reached ({day})", **meta}
-    _record_sent(digest, home=False, push_back_window_at=window)
+    _record_sent(digest, push_back_window_at=window)
     return {
         "status": "not_live",
         "detail": (f"{host.INJECTION_PERMISSION_DETAIL} Deliver the digest on the fallback channel."
@@ -189,9 +187,9 @@ def _deliver(settings: Settings, digest: Result, now_dt, inject: host.Injector,
 
 def scan_queued(limit: int, transcript_chars: int) -> List[Result]:
     scanned: List[Result] = []
-    for row in items.dirty_list(limit=max(1, min(limit, MAX_SCAN_PER_TICK))):
+    for row in scan_queue.dirty_list(limit=max(1, min(limit, MAX_SCAN_PER_TICK))):
         try:
-            scanned.append(extraction.scan_session(
+            scanned.append(planner.scan_session(
                 str(row["session_id"]), transcript_chars=transcript_chars,
                 expected_ended_at=row["ended_at"]))
         except Exception as exc:  # noqa: BLE001
@@ -224,14 +222,25 @@ def _tick(settings: Settings, inject: Optional[host.Injector],
     if clock.in_quiet_hours(now_dt):
         return {"status": "quiet", "detail": f"quiet hours ({clock.QUIET_HOURS_LABEL})"}
     try:
-        _write(lambda conn: pacing.prune(conn, time.time()))
+        _write(lambda conn: (pacing.prune(conn, time.time()), threads.sweep(conn, time.time())))
     except StoreFailure:
         logger.exception("pulse-lite: prune failed")
     scanned = scan_queued(scan_limit, settings.transcript_chars)
+    replanned = replan_due()
+    planning = {"scanned": scanned, "replanned": replanned}
     try:
-        return {**_tick_delivery(settings, now_dt, inject, push_send), "scanned": scanned}
+        return {**_tick_delivery(settings, now_dt, inject, push_send), **planning}
     except StoreFailure as exc:
-        return {"status": "error", "detail": f"store: {exc}"[:200], "scanned": scanned}
+        return {"status": "error", "detail": f"store: {exc}"[:200], **planning}
+
+
+def replan_due() -> Optional[Result]:
+    """One batched re-plan of threads past their review time (None when none)."""
+    try:
+        return planner.replan_due()
+    except Exception as exc:  # noqa: BLE001 - planning never blocks delivery
+        logger.exception("pulse-lite: re-plan failed")
+        return {"status": "error", "error": str(exc)[:200]}
 
 
 def _tick_delivery(settings: Settings, now_dt, inject: Optional[host.Injector],
@@ -239,7 +248,7 @@ def _tick_delivery(settings: Settings, now_dt, inject: Optional[host.Injector],
     hold = _pacing_hold(settings, now_dt)
     if hold:
         return hold
-    if not items.get_home():
+    if not host.get_home():
         return {"status": "no_home", "detail": NO_HOME_DETAIL}
     if inject is None and not settings.allow_bot_chat_fallback:
         return {"status": "deferred", "detail": "home injection unavailable"}
@@ -267,7 +276,7 @@ def tick(settings: Settings, *, inject: Optional[host.Injector] = None,
 # ── manual nudge ──────────────────────────────────────────────────────────────
 
 def _nudge(settings: Settings, inject: Optional[host.Injector]) -> Result:
-    if not items.get_home():
+    if not host.get_home():
         return {"status": "no_home", "detail": NO_HOME_DETAIL}
     if inject is None:
         return {"status": "no_ctx", "detail": "no gateway context"}
@@ -289,7 +298,7 @@ def _nudge(settings: Settings, inject: Optional[host.Injector]) -> Result:
     if not outcome:
         return {"status": "not_live", "detail": "home chat has no live session; not delivered",
                 "digest": digest["text"], **meta}
-    _record_sent(digest, home=True)
+    _record_sent(digest)
     return {"status": "delivered", "count": digest["count"], "text": digest["text"],
             "channel": ledger.HOME, **meta}
 

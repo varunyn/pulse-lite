@@ -1,10 +1,14 @@
-"""Read-only queries against Hermes' own session store (`<home>/state.db`)."""
+"""Read-only queries against Hermes' own session store (`<home>/state.db`).
+
+Only the home-chat injection check lives here: it needs every session of a
+gateway `session_key`, which Hermes' public storage interface does not offer
+(`transcripts` reads sessions through that interface)."""
 from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 from . import paths, transcripts
 
@@ -17,29 +21,6 @@ def read_only(db: Optional[Path] = None, *, timeout: float = 5) -> Iterator[sqli
         yield conn
     finally:
         conn.close()
-
-
-def session_source(session_id: str) -> str:
-    """The session's source (cli, cron, telegram, ...), '' when unreadable."""
-    try:
-        with read_only() as db:
-            row = db.execute("SELECT source FROM sessions WHERE id=?", (session_id,)).fetchone()
-    except Exception:  # noqa: BLE001 - fail open: an unreadable store still scans
-        return ""
-    return str(row[0] or "") if row else ""
-
-
-def session_exists(session_id: str) -> Optional[bool]:
-    """Whether Hermes has a row for the session; None when the store is unreadable.
-
-    A missing row is final: `hermes sessions export` reads the same store, so
-    a session Hermes never persisted can never be exported.
-    """
-    try:
-        with read_only() as db:
-            return db.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone() is not None
-    except Exception:  # noqa: BLE001
-        return None
 
 
 def message_baseline(session_key: str) -> Optional[int]:
@@ -111,23 +92,3 @@ def find_injected_row(
             "session_key": session_key,
         }, True
     return None, True
-
-
-def session_titles(
-    hermes_home: Path, *, oldest: float, newest: float, limit: int,
-) -> List[Tuple[Any, str, float, str]]:
-    """(id, title, started_at, source) of titled non-cron sessions, newest first."""
-    state_db = hermes_home / "state.db"
-    if not state_db.exists():
-        return []
-    try:
-        with read_only(state_db, timeout=3) as db:
-            return db.execute(
-                "SELECT id, title, started_at, source FROM sessions"
-                " WHERE source != 'cron' AND title IS NOT NULL AND title != ''"
-                " AND started_at BETWEEN ? AND ?"
-                " ORDER BY started_at DESC LIMIT ?",
-                (oldest, newest, limit),
-            ).fetchall()
-    except Exception:  # noqa: BLE001
-        return []

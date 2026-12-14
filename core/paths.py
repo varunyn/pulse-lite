@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 PLUGIN_ID = "pulse-lite"
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
@@ -49,14 +49,29 @@ def db_path() -> Path:
     return data_dir() / "pulse-lite.db"
 
 
-def read_config() -> Dict[str, Any]:
-    """This home's config.yaml, or {} when it is missing or unreadable."""
+def read_config(hermes_home: Optional[Path] = None) -> Dict[str, Any]:
+    """The config.yaml of *hermes_home* (default: this home), or {} when it
+    is missing or unreadable."""
     try:
         import yaml  # type: ignore
-        loaded = yaml.safe_load((home() / "config.yaml").read_text(encoding="utf-8"))
+        loaded = yaml.safe_load(((hermes_home or home()) / "config.yaml").read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001 - diagnostics only
         return {}
     return loaded if isinstance(loaded, dict) else {}
+
+
+def dotenv(path: Path) -> Dict[str, str]:
+    """`NAME=value` pairs of a `.env` file, or {} when it cannot be read."""
+    values: Dict[str, str] = {}
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                name, value = line.split("=", 1)
+                values[name.strip()] = value.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return values
 
 
 def section(config: Any, *keys: str) -> Dict[str, Any]:

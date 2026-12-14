@@ -1,26 +1,27 @@
 # hermes-pulse-lite
 
-An organic **serendipity and follow-up plugin** for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
+A **proactive, memory-grounded companion plugin** for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
-Most proactive agent plugins act like a todo-list cron job (`1. [promise] ...`). `pulse-lite` is built around a different idea: **high-bar, memory-grounded proactivity** powered by a cheap auxiliary model. It mines ended sessions for both follow-ups and *curiosities*, cross-pollinates them with dormant memories (Mnemosyne + past chats) and fresh local notes (Obsidian Vault), and stays silent unless a decision gate decides something is genuinely worth bringing up right now.
+Most proactive agent plugins act like a todo-list cron job (`1. [promise] ...`). `pulse-lite` keeps track of what is going on in the user's life instead: the plans, goals, problems, events and interests that continue after a chat. For each one it works out what a well-timed message could do next: ask for a missing detail, offer to do work (including looking up fresh information), check in, or remind. A decision gate stays silent unless one of those messages genuinely helps right now.
+
+Nothing in the plugin knows about any particular topic. Trips, health goals, a job search or a home project all use the same generic structure, and the model decides what each situation needs.
 
 ## How it works
 
-1. **Passive capture (`on_session_end`)** — Marks ended non-cron sessions dirty in a local SQLite database (`<HERMES_HOME>/pulse-lite/pulse-lite.db`).
-2. **Cheap extraction (`core/extraction.py`)** — Exports dirty transcripts via `hermes sessions export` and runs one `call_llm(task="compression")` call to extract:
-   - `commitment` (user will do)
-   - `promise` (Hermes will do)
-   - `watch` (tell me when X changes)
-   - `curiosity` (topics, books, tools, shows, or open questions the user cared about)
-   along with a short `topic` tag and verbatim `evidence` quote. When the same session ends again, the scan reads new messages and checks whether they resolve any of the 20 most recent active follow-ups tracked for that session.
-3. **Serendipity & decision gate (`core/signals.py`, `core/gate.py`)** — Combines open items with:
-   - Dormant **Mnemosyne** memories (`MNEMOSYNE_URL` HTTP API or read-only `mnemosyne.db` fallback)
-   - Older non-cron **session titles** from `state.db`
-   - Recent **Obsidian Vault** signals (Markdown notes in your configured `vault_path`, optionally scoped with `vault_include_paths`)
-   - Optional **deployment-local signals** (see [Local signal sources](#local-signal-sources))
-   
-   One auxiliary-LLM gate scores candidates on timeliness, novelty, and user feedback (`liked` / `meh` / `snooze`), returning `send: false` (silence) unless it clears `min_score` (default `7/10`, honoured as configured across `1–10` in both the combined gate and the optional JEV gate). When it does speak, it writes a single natural, grounded message.
-4. **Quiet-hours & daily cap** — Never delivers during quiet hours (`22:00–07:00 America/Chicago`), enforces up to `max_nudges_per_day` (default `5`) nudges per day per channel (home chat and fallback) spaced via `spontaneous_jitter` (`08:30–20:30`), and still scans dirty sessions even after today's delivery cap is spent.
+1. **Passive capture (`on_session_end`)**: queues ended non-cron sessions in a local SQLite database (`<HERMES_HOME>/pulse-lite/pulse-lite.db`). Deleting a chat (`on_session_delete`, reason `delete`) removes what pulse-lite learned from it: its quotes, and any thread that came only from it.
+2. **Planner (`core/planner.py`)**: reads each queued transcript in-process through Hermes' storage interface and makes one auxiliary call (`call_llm(task="compression")`) that sees the new messages and the open threads. It returns new or changed **threads**. A thread is one ongoing situation, with:
+   - `situation`: what is going on;
+   - `known` / `unknown`: what is settled and what is still open;
+   - `horizon`: a date or window, `ongoing`, or `none`;
+   - `review_at`: when to look again even if nobody mentions it;
+   - up to three **moves**: possible messages, each with a kind (`ask`, `offer`, `check_in`, `remind`), a brief, a reason, and a time window.
+
+   Every change must quote the chat line it rests on. Hermes saying "I'll do X" is never a move, and passing technical questions or finished work never become threads.
+3. **Re-planning as time passes**: a tick re-plans, in one batched call, the threads whose `review_at` has passed. It sees each thread's move history and the current time, so a thread can ripen as its horizon gets closer, move on after an unanswered question, go dormant, or close.
+4. **Decision gate (`core/gate.py`)**: candidates are the due moves, at most one per thread and at most one message per thread per day (a reminder due today is the exception); how often a thread is touched is the planner's call. Dormant memories from the profile's memory store (Hermes **native** memory, **Hindsight** or **Mnemosyne**, see [Memory source](#memory-source)), recent **Obsidian Vault** notes and optional [local signals](#local-signal-sources) ride along as supporting context. One auxiliary call, or JEV plus a writer, returns `send: false` unless a move clears `min_score` (default `7/10`), and otherwise writes one natural, grounded message.
+5. **Pacing**: never delivers during quiet hours (`22:00–07:00 America/Chicago`), sends at most `max_nudges_per_day` (default `5`) per channel, spaces sends via `spontaneous_jitter` (`08:30–20:30`), and keeps planning even after the day's cap is spent.
+
+Every move is written from the thread alone. When a situation needs fresh outside information (news, prices, weather), the move is an `offer` to look it up; the home agent does that with its tools when the user says yes. See `docs/design/threads.md`.
 
 ## Installation
 
@@ -69,13 +70,37 @@ Set `allow_gateway_injection: true` under `plugins.entries.pulse-lite` (required
 | `max_nudges_per_day` | `5` | Max nudges per day per channel |
 | `spontaneous_jitter` | `true` | Pick a random daily time window (`08:30–20:30`) before running the decision gate |
 | `jev_gate_enabled` | `false` | Use the profile's installed `hermes-jev` plugin to choose a candidate. The existing auxiliary model writes only when JEV finds a candidate worth sending. |
-| `serendipity_enabled` | `true` | Enable Mnemosyne + Vault + past-session cross-pollination |
+| `serendipity_enabled` | `true` | Offer memories and Vault notes to the decision gate as supporting context |
+| `memory_source` | `auto` | Memory store read for supporting context: `auto`, `native`, `hindsight`, `mnemosyne` or `none` (see [Memory source](#memory-source)) |
 | `vault_path` | unset | Optional path to your Obsidian/Markdown vault directory. Unset or `null` probes `HERMES_VAULT_DIR`, `/vault`, and `./Hermes-Vault`. |
 | `vault_include_paths` | unset | Optional allowlist of Vault-relative files/folders. Unset or `null` scans all non-hidden Markdown notes in the Vault; `[]` disables Vault signals; e.g. `["Projects/Hawaii"]` scopes signals to that folder. |
 | `allow_bot_chat_fallback` | `true` | Set to `false` to keep scheduled nudges in the configured home chat. |
 | `allow_push_fallback` | `true` | When the home chat has no live session, send the nudge to the phone via the Hermes `push` platform (mobile-app connector or legacy push plugin) before the Bot Chat fallback; no-op when push is not configured. |
 | `scheduler_enabled` | `true` | Run an in-gateway background timer (zero outer-agent tokens) |
 | `scheduler_interval_minutes` | `20` | Minutes between in-gateway scheduled ticks (`5–1440`) |
+
+### Memory source
+
+The gate reads up to six dormant memories (last mentioned at least three days
+ago). `memory_source: auto` (the default) follows the profile's own
+`memory.provider` in `config.yaml`. Hermes keeps the native files next to an
+external provider, so with Hindsight or Mnemosyne up to half of the memories
+come from `USER.md`/`MEMORY.md` and the rest from that store:
+
+| Store | Selected by | What is read |
+| --- | --- | --- |
+| Hermes native | `native`, or `auto` with any other provider (or none) | Entries of the profile's `memories/USER.md`, then `MEMORY.md` (undated, in file order) |
+| Hindsight | `hindsight`, or `auto` with `memory.provider: hindsight` | The newest valid observations (Hindsight's consolidated beliefs), then `world` facts, of the profile's static bank via `memories/list`; `experience` facts (the agent's own actions) are skipped |
+| Mnemosyne | `mnemosyne`, or `auto` with `memory.provider: mnemosyne` | Important active memories of this profile, from the dashboard API with a SQLite fallback |
+
+Hindsight's endpoint, bank and key are resolved the way the Hindsight plugin
+does: `<profile>/hindsight/config.json` (`api_url`, `bank_id`, `apiKey`), then
+`HINDSIGHT_API_URL`, `HINDSIGHT_BANK_ID` and `HINDSIGHT_API_KEY` from the
+profile `.env` or environment. When the plugin's own resolution could choose
+another bank or address (`local`/`local_embedded` modes, `bank_id_template`,
+per-chat `chats` banks or `recall_additional_banks`), Hindsight is not read
+rather than guessed. Memories written by cron runs or by pulse-lite itself are dropped
+from every store. An unreachable store only removes this supporting context.
 
 Environment variables (optional):
 - `MNEMOSYNE_URL` (default `http://127.0.0.1:8765`)
@@ -85,19 +110,21 @@ Environment variables (optional):
 ## Commands & Tools
 
 - **Slash command (`/pulselite`)**:
-  - `/pulselite` — status (dirty queue, open items, scans, home chat)
-  - `/pulselite home` — bind current chat as the primary delivery target
-  - `/pulselite digest` — dry-run the decision gate and print what it would say (or why it stayed quiet)
-  - `/pulselite nudge-now` — compose and inject into home chat immediately
-  - `/pulselite done <id>` — close an item
-  - `/pulselite snooze <id> [days]` — snooze an item (default 3 days)
-  - `/pulselite liked [topic]` / `/pulselite meh [topic]` — steer future gate scoring
-- **CLI**: `hermes [-p <profile>] pulse-lite status|scan|items|home|digest|nudge-now|done|tick|funnel|feedback [--json]`
+  - `/pulselite`: status (queue, scans, active threads, planned moves, home chat)
+  - `/pulselite home`: bind the current chat as the primary delivery target
+  - `/pulselite threads`: list active threads and their next move
+  - `/pulselite digest`: dry-run the decision gate and print what it would say (or why it stayed quiet)
+  - `/pulselite nudge-now`: compose and inject into the home chat immediately
+  - `/pulselite done <thread>`: close a thread as finished
+  - `/pulselite stop <thread>`: close a thread; no more messages about it
+  - `/pulselite snooze <thread> [days]`: snooze a thread (default 3 days)
+  - `/pulselite liked <thread>` / `/pulselite meh <thread>`: steer future gate scoring
+- **CLI**: `hermes [-p <profile>] pulse-lite status|scan|replan|threads|home|digest|nudge-now|done|stop|tick|funnel|feedback [--json]`
 - **Agent tools**: `pulselite_nudge`, `pulselite_tick`
 
 ### Diagnosing silent ticks (`funnel`)
 
-Every `tick()` and manual nudge records one best-effort row in the `tick_events` ledger. It captures the outcome, delivery channel if applicable, gate score and reason, candidates considered, sessions scanned, and items found. Regular events are retained for 30 days. Events with a verdict remain available for feedback export.
+Every `tick()` and manual nudge records one best-effort row in the `tick_events` ledger. It captures the outcome, delivery channel if applicable, gate score and reason, candidates considered, the thread and move sent, sessions scanned, and threads updated or re-planned. Regular events are retained for 30 days. Events with a verdict remain available for feedback export.
 
 ```bash
 hermes pulse-lite funnel --hours 72 --json
@@ -114,7 +141,7 @@ def gather_signals(hermes_home: pathlib.Path, limit: int) -> list[dict]:
     ...  # each dict needs a unique "signal_key"; other keys are free-form context
 ```
 
-Its signals reach the decision gate as `local_signals` supporting context (and as JEV supporting signals). Failures are logged and ignored. The file is deployment-only and never committed here.
+Its signals reach the decision gate as supporting context (`supporting_signals`, also offered to JEV). Failures are logged and ignored. The file is deployment-only and never committed here.
 
 ## Code layout
 
@@ -123,19 +150,19 @@ The plugin entry point (`__init__.py`) only registers hooks, tools and commands.
 | Module | Owns |
 | --- | --- |
 | `config` | Plugin settings (`plugins.entries.pulse-lite.settings`), parsed in one place |
-| `clock`, `paths` | Plugin timezone and quiet hours; Hermes home, data dir, config.yaml |
+| `clock`, `paths` | Plugin timezone, quiet hours and local date parsing; Hermes home, data dir, config.yaml |
 | `store` | `pulse-lite.db` connection, schema and migrations (`PRAGMA user_version`) |
-| `hermes_state` | Read-only queries against Hermes' `state.db` |
+| `hermes_state` | The home-chat injection check (read-only `state.db`); transcripts are read through Hermes' storage interface |
 | `llm` | Auxiliary-model calls and response text extraction |
 | `transcripts` | Session export, rendering, injected-nudge exclusion |
-| `extraction` | Follow-up extraction and reconciliation (one call per scan) |
-| `items` | Dirty queue, tracked items, feedback votes, home chat |
-| `topics` | Topic matching, due dates, open-item eligibility |
-| `signals` | Mnemosyne, past chats, Vault, local signal sources |
-| `gate` | Candidate pool and decision (combined gate or JEV + writer) |
+| `scan_queue` | Ended sessions waiting for the planner, with retry backoff |
+| `planner` | Threads from ended sessions and time-based re-plans (one call each) |
+| `threads` | Threads, moves, votes and dormancy: what pulse-lite knows and could say |
+| `signals` | Memories (native, Hindsight, Mnemosyne), Vault and local supporting context for the gate |
+| `gate` | Decision over due moves (combined gate or JEV + writer) |
 | `pacing` | Daily caps, spontaneous send window, retention |
 | `ledger` | Tick outcome ledger, delivery states, funnel, verdicts |
-| `host` | Gateway adapters: verified home-chat injection, phone push |
+| `host` | Home chat, verified home-chat injection, phone push |
 | `engine` | The tick and manual-nudge pipelines |
 | `runtime`, `scheduler`, `commands` | Bound host context; in-gateway timer; slash/CLI/tool handlers |
 
@@ -143,7 +170,7 @@ Run the tests with `python3 -m unittest discover -s tests`.
 
 ## Dashboard
 
-`dashboard.py` (page in `web/dashboard.html`) shows recent tick outcomes, gate scores, delivery limits, and tracked items from each profile's database. Done, Snooze, Meh, and Liked use the deployed plugin's own actions. Recent activity identifies confirmed sends and fallback handoffs. You can leave a verdict and optional note, then export labeled examples with `hermes pulse-lite feedback --json`.
+`dashboard.py` (page in `web/dashboard.html`) shows recent tick outcomes, gate scores, delivery limits, and each profile's threads with their unknowns, planned moves (and why), and sent moves. Done, Stop, Snooze, Meh, and Liked use the deployed plugin's own actions. Recent activity identifies confirmed sends and fallback handoffs. You can leave a verdict and optional note, then export labeled examples with `hermes pulse-lite feedback --json`.
 
 ```bash
 python3 dashboard.py --home ~/.hermes --port 8799   # http://127.0.0.1:8799
@@ -152,19 +179,20 @@ python3 dashboard.py --snapshot dash.html           # static page, data embedded
 
 ## Evals (with Langfuse)
 
-`evals/` tests both prompt-heavy stages (`core/extraction.py` `PROMPT` extraction and `core/gate.py` `GATE_PROMPT` decision gate + organic voice) and logs datasets, OTLP traces, and numeric scores (`pass`, `grounded`, `voice_clean`) to **Langfuse** (v4 `/api/public/otel/v1/traces`, `/api/public/scores`, `/api/public/datasets`):
+`evals/` tests the three prompt-heavy stages — the planner scan (`core/planner.py` `SCAN_PROMPT`), the re-plan (`REPLAN_PROMPT`), and the decision gate (`core/gate.py`, combined and writer prompts) — and logs datasets, OTLP traces, and numeric scores (`pass`, `grounded`, `voice_clean`) to **Langfuse** (v4 `/api/public/otel/v1/traces`, `/api/public/scores`, `/api/public/datasets`):
 
-- `evals/datasets/extraction.json` — small talk (0 items), explicit date commitment, unfinished promise vs finished work, `curiosity` seed, prompt-injection resilience, and verbatim evidence grounding.
-- `evals/datasets/gate.json` — Vault × dormant-memory serendipity hit, low-signal silence, feedback-suppressed topic (`meh`/`snooze`), due-today commitment, and anti-boilerplate checks.
+- `evals/datasets/planner.json` — small talk and finished work (no threads), dated plans and relative dates, Hermes promises that are not moves, a goal missing details (one ask), updating and closing an existing thread, fresh information offered rather than sent, prompt-injection resilience, and evidence grounding (any update `parse_plan` drops fails the case).
+- `evals/datasets/replan.json` — a passed horizon closes, an unanswered ask is not repeated, stale interest rests, an upcoming horizon gets a timely move.
+- `evals/datasets/gate.json` — a move with a supporting signal, low-value silence, feedback-suppressed situations (`stop`/`meh`), due-today reminders, choosing the timely candidate, no false work claims, and injection in a signal.
 
-Run inside the Hermes container (or any environment with `agent.auxiliary_client`):
+Each case fixes its own `now`, so results do not depend on the run date. Run inside the Hermes container (or any environment with `agent.auxiliary_client`):
 
 ```bash
 PYTHONPATH=/opt/hermes HERMES_HOME=/opt/data/profiles/daily \
   python3 evals/run_evals.py --run-name my-prompt-v1
 ```
 
-Pass `--no-langfuse` for offline local runs, or `--suite extraction|gate` to run one suite.
+Pass `--no-langfuse` for offline local runs, `--suite planner|replan|gate` to run one suite, or `--case <id>` (repeatable) for single cases.
 
 ## License
 

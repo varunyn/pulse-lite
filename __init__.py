@@ -1,10 +1,11 @@
 """Pulse-lite: organic, memory-grounded follow-up nudges for Hermes.
 
-`on_session_end` queues ended sessions (cron runs excluded); each queued
-session is scanned for commitments, promises, watches and curiosities with
-one auxiliary call. Inside a live gateway an in-process scheduler runs the
-tick on a timer with zero outer-agent tokens, and a decision gate decides
-whether anything earns a message. The `pulselite_tick` / `pulselite_nudge`
+`on_session_end` queues ended sessions (cron runs excluded); a planner keeps
+the user's ongoing situations (threads) and their possible next messages
+(moves) current with one auxiliary call per session, and re-plans threads as
+time passes. Inside a live gateway an in-process scheduler runs the tick on a
+timer with zero outer-agent tokens, and a decision gate decides whether a due
+move earns a message. The `pulselite_tick` / `pulselite_nudge`
 tools and the `pulse-lite` CLI remain for manual runs and verification.
 
 This module only wires the plugin into Hermes; see `core/` for the logic.
@@ -41,6 +42,7 @@ _TICK_SCHEMA = {
 def register(ctx) -> None:
     runtime.CTX = ctx
     ctx.register_hook("on_session_end", runtime.on_session_end)
+    ctx.register_hook("on_session_delete", runtime.on_session_delete)
     ctx.register_command("pulselite", handler=commands.slash,
                          description="Pulse-lite scanner and nudges (read-only until home is set)")
     ctx.register_tool(name="pulselite_nudge", toolset="pulse-lite", schema=_NUDGE_SCHEMA,

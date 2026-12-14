@@ -1,4 +1,5 @@
-"""Tests for dashboard.py item actions (Done/Snooze/Meh/Liked).
+"""Tests for dashboard.py: the threads read model and thread actions
+(Done/Stop/Snooze/Meh/Liked), tick verdicts, and old-database tolerance.
 
 Actions must execute the deployed plugin's own core functions against a
 per-profile layout: <home>/profiles/<p>/plugins/pulse-lite/ (code) plus
@@ -45,8 +46,8 @@ class _PluginFixture:
 
     def _load_plugin(self):
         self.pkg = dashboard.profile_plugin(self.db)
-        for name in ("clock", "config", "engine", "host", "items", "ledger",
-                     "pacing", "runtime", "store"):
+        for name in ("clock", "config", "engine", "host", "ledger", "pacing",
+                     "runtime", "store", "threads"):
             setattr(self, name, importlib.import_module(f"{self.pkg.__name__}.core.{name}"))
 
     def _do_nudge(self):
@@ -56,6 +57,43 @@ class _PluginFixture:
     def _prune(self, now):
         with self.store.transaction() as conn:
             self.pacing.prune(conn, now)
+
+    def _move(self, kind="ask", brief="Ask which week", why="dates are open",
+              start=-86400, end=7 * 86400):
+        now = time.time()
+        return self.threads.Move(kind, brief, why, now + start, now + end)
+
+    def _insert_thread(self, situation="Planning a trip to Japan", *, status="active",
+                       moves=None, unknown=("which week",), horizon="ongoing"):
+        """A thread created through the plugin's own store API."""
+        fields = {"situation": situation, "known": ["wants to go in spring"],
+                  "unknown": list(unknown), "horizon": horizon, "status": status}
+        update = self.threads.ThreadUpdate(
+            None, fields, tuple(moves) if moves is not None else (self._move(),), "evidence")
+        with self.store.transaction() as conn:
+            return self.threads.apply(conn, [update], now=time.time(), session_id="s1")[0]
+
+    def _thread_row(self, thread_id):
+        conn = sqlite3.connect(f"file:{self.db}?mode=ro", uri=True)
+        try:
+            return conn.execute("SELECT status, closed_reason, snooze_until FROM threads"
+                                " WHERE id=?", (thread_id,)).fetchone()
+        finally:
+            conn.close()
+
+    def _feedback(self):
+        conn = sqlite3.connect(f"file:{self.db}?mode=ro", uri=True)
+        try:
+            return conn.execute("SELECT vote, thread_id FROM feedback ORDER BY id").fetchall()
+        finally:
+            conn.close()
+
+    def _last_event_id(self):
+        conn = self.store.connect()
+        try:
+            return conn.execute("SELECT id FROM tick_events ORDER BY id DESC LIMIT 1").fetchone()[0]
+        finally:
+            conn.close()
 
 
 class DashboardActionTests(_PluginFixture, unittest.TestCase):
@@ -73,63 +111,102 @@ class DashboardActionTests(_PluginFixture, unittest.TestCase):
         import shutil as _sh
         _sh.rmtree(self.tmp, ignore_errors=True)
 
-    def _insert_item(self, topic="acoustic panels"):
-        conn = self.store.connect()
-        try:
-            cur = conn.execute(
-                "INSERT INTO items(kind, topic, text, evidence, due, explicit,"
-                " session_id, created_at) VALUES('commitment', ?, 't', 'e',"
-                " NULL, 1, 's1', ?)",
-                (topic, time.time()),
-            )
-            conn.commit()
-            return cur.lastrowid
-        finally:
-            conn.close()
+    def test_done_closes_thread_and_records_feedback(self):
+        thread_id = self._insert_thread()
+        result = dashboard.execute_action(self.home, "testp", "done", thread_id=thread_id)
+        self.assertEqual((result["status"], result["thread_id"]), ("ok", thread_id))
+        self.assertEqual(self._thread_row(thread_id)[:2], ("closed", "user marked done"))
+        self.assertEqual(self._feedback(), [("done", thread_id)])
+        self.assertEqual(dashboard.profile_data("testp", self.db, 24)["threads"], [])
 
-    def _row(self, item_id):
-        conn = sqlite3.connect(f"file:{self.db}?mode=ro", uri=True)
-        try:
-            return conn.execute(
-                "SELECT status, snooze_until FROM items WHERE id=?",
-                (item_id,)).fetchone()
-        finally:
-            conn.close()
-
-    def _feedback(self):
-        conn = sqlite3.connect(f"file:{self.db}?mode=ro", uri=True)
-        try:
-            return conn.execute(
-                "SELECT vote, topic FROM feedback ORDER BY id").fetchall()
-        finally:
-            conn.close()
-
-    def test_done_closes_item_and_records_feedback(self):
-        item_id = self._insert_item()
-        result = dashboard.execute_action(self.home, "testp", "done",
-                                          item_id=item_id)
+    def test_stop_closes_thread_as_declined(self):
+        thread_id = self._insert_thread()
+        result = dashboard.execute_action(self.home, "testp", "stop", thread_id=str(thread_id))
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(self._row(item_id)[0], "done")
-        self.assertEqual(self._feedback(), [("done", "acoustic panels")])
+        self.assertEqual(self._thread_row(thread_id)[:2], ("closed", "user asked to stop"))
+        self.assertEqual(self._feedback(), [("stop", thread_id)])
 
     def test_snooze_sets_until_and_records_feedback(self):
-        item_id = self._insert_item()
+        thread_id = self._insert_thread()
         before = time.time()
         result = dashboard.execute_action(self.home, "testp", "snooze",
-                                          item_id=item_id, days=7)
+                                          thread_id=thread_id, days=7)
         self.assertEqual(result["status"], "ok")
-        status, snooze_until = self._row(item_id)
-        self.assertEqual(status, "open")
+        status, _reason, snooze_until = self._thread_row(thread_id)
+        self.assertEqual(status, "active")
         self.assertGreater(snooze_until, before + 6 * 86400)
-        self.assertEqual(self._feedback(), [("snooze", "acoustic panels")])
+        self.assertEqual(self._feedback(), [("snooze", thread_id)])
+        thread = dashboard.profile_data("testp", self.db, 24)["threads"][0]
+        self.assertEqual(thread["snooze_until"], snooze_until)
+        self.assertEqual(thread["feedback"], {"vote": "snooze"})
 
-    def test_meh_resolves_topic_from_item(self):
-        item_id = self._insert_item(topic="crypto prices")
-        result = dashboard.execute_action(self.home, "testp", "meh",
-                                          item_id=item_id)
-        self.assertEqual(result["topic"], "crypto prices")
-        self.assertEqual(self._row(item_id)[0], "open")  # vote only: stays open
-        self.assertEqual(self._feedback(), [("meh", "crypto prices")])
+    def test_votes_keep_thread_open_and_show_latest(self):
+        thread_id = self._insert_thread()
+        dashboard.execute_action(self.home, "testp", "liked", thread_id=thread_id)
+        result = dashboard.execute_action(self.home, "testp", "meh", thread_id=thread_id)
+        self.assertEqual((result["status"], result["vote"]), ("ok", "meh"))
+        self.assertEqual(self._thread_row(thread_id)[0], "active")
+        self.assertEqual(self._feedback(), [("liked", thread_id), ("meh", thread_id)])
+        thread = dashboard.profile_data("testp", self.db, 24)["threads"][0]
+        self.assertEqual(thread["feedback"], {"vote": "meh"})
+
+    def test_thread_read_model_shape(self):
+        thread_id = self._insert_thread(moves=[
+            self._move("remind", "Mention the passport", "it expires soon", start=86400),
+            self._move("ask", "Ask which week", "dates are open")])
+        sent_move = self._move("check_in", "Ask how booking went", "booked last week")
+        with self.store.transaction() as conn:
+            move_id = conn.execute(
+                "INSERT INTO moves(thread_id, kind, brief, why, not_before, expires,"
+                " created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (thread_id, sent_move.kind, sent_move.brief, sent_move.why,
+                 sent_move.not_before, sent_move.expires, time.time())).lastrowid
+            self.threads.mark_sent(conn, move_id, now=time.time())
+        dormant_id = self._insert_thread("Learning the guitar", status="dormant", moves=[])
+        self._insert_thread("Finished errand", status="closed", moves=[])
+
+        data = dashboard.profile_data("testp", self.db, 24)
+        self.assertEqual(data["threads_by_status"], {"active": 1, "dormant": 1, "closed": 1})
+        self.assertEqual(data["moves_by_kind"], {"remind": 1, "ask": 1})
+        self.assertEqual([t["id"] for t in data["threads"]], [thread_id, dormant_id])
+        thread = data["threads"][0]
+        day = lambda ts: self.clock.day_key(self.clock.from_ts(ts))  # noqa: E731
+        today = day(time.time())
+        self.assertEqual(thread["situation"], "Planning a trip to Japan")
+        self.assertEqual(thread["known"], ["wants to go in spring"])
+        self.assertEqual(thread["unknown"], ["which week"])
+        self.assertEqual((thread["horizon"], thread["status"]), ("ongoing", "active"))
+        self.assertRegex(thread["review_at"], r"^\d{4}-\d{2}-\d{2}$")
+        self.assertIsNotNone(thread["last_nudged_at"])
+        self.assertIsNone(thread["snooze_until"])
+        self.assertIsNone(thread["feedback"])
+        # Planned moves in window order; sent moves as history.
+        self.assertEqual([m["kind"] for m in thread["planned"]], ["ask", "remind"])
+        ask = thread["planned"][0]
+        self.assertEqual((ask["brief"], ask["why"]), ("Ask which week", "dates are open"))
+        self.assertRegex(ask["not_before"], r"^\d{4}-\d{2}-\d{2}$")
+        self.assertEqual(thread["sent"], [{
+            "id": move_id, "kind": "check_in", "brief": "Ask how booking went",
+            "why": "booked last week", "not_before": day(sent_move.not_before),
+            "expires": day(sent_move.expires),
+            "sent": today, "outcome": ""}])
+        # Just nudged: the thread rests for the rest of the day.
+        self.assertIsNone(data["next_move"])
+        self.assertEqual(data["due_moves"], 0)
+
+    def test_next_move_is_soonest_due_on_active_unsnoozed_thread(self):
+        later = self._insert_thread("Later thread", moves=[self._move(end=9 * 86400)])
+        sooner = self._insert_thread("Sooner thread", moves=[self._move(brief="Soon", end=2 * 86400)])
+        self._insert_thread("Future thread", moves=[self._move(start=86400)])
+        data = dashboard.profile_data("testp", self.db, 24)
+        self.assertEqual(data["due_moves"], 2)
+        self.assertEqual(data["next_move"]["thread_id"], sooner)
+        self.assertEqual((data["next_move"]["kind"], data["next_move"]["brief"],
+                          data["next_move"]["situation"]), ("ask", "Soon", "Sooner thread"))
+        # Snoozing it makes the other thread's move next.
+        dashboard.execute_action(self.home, "testp", "snooze", thread_id=sooner, days=3)
+        data = dashboard.profile_data("testp", self.db, 24)
+        self.assertEqual(data["next_move"]["thread_id"], later)
 
     def test_tick_feedback_action_records_verdict(self):
         self.ledger.record_event({
@@ -162,37 +239,21 @@ class DashboardActionTests(_PluginFixture, unittest.TestCase):
                 self.home, "testp", "tick_feedback", event_id=event_id,
                 verdict="maybe")
 
-    def test_next_candidate_is_newest_unsnoozed_item(self):
-        self._insert_item(topic="older topic")
-        newest = self._insert_item(topic="newer topic")
-        data = dashboard.profile_data("testp", self.db, 24)
-        self.assertEqual(data["next_candidate"]["topic"], "newer topic")
-        # Snoozing the newest makes the older one the would-be candidate.
-        dashboard.execute_action(self.home, "testp", "snooze",
-                                 item_id=newest, days=3)
-        data = dashboard.profile_data("testp", self.db, 24)
-        self.assertEqual(data["next_candidate"]["topic"], "older topic")
-
-    def test_recent_event_resolves_item_ids_to_item_text(self):
-        item_id = self._insert_item(topic="passport renewal")
+    def test_recent_event_links_thread_situation(self):
+        thread_id = self._insert_thread("Renewing a passport")
         self.ledger.record_event({
-            "status": "pushed", "score": 8, "item_ids": [item_id],
-            "candidate_count": 1})
-        conn = self.store.connect()
-        try:
-            event_id = conn.execute(
-                "SELECT id FROM tick_events ORDER BY id DESC LIMIT 1"
-            ).fetchone()[0]
-        finally:
-            conn.close()
+            "status": "pushed", "score": 8, "thread_id": thread_id, "move_id": 1,
+            "candidate": "ask: Ask which week (Renewing a passport)", "candidate_count": 1,
+            "scanned": [{"threads": [thread_id]}], "replanned": {"threads": [1, 2]}})
+        self.ledger.record_event({"status": "empty", "detail": "no due moves"})
         data = dashboard.profile_data("testp", self.db, 24)
-        recent = {e["id"]: e for e in data["events"]["recent"]}
-        event = recent[event_id]
-        self.assertEqual(event["message"], "")  # pre-message-column style row
-        self.assertEqual(len(event["items"]), 1)
-        self.assertEqual(event["items"][0]["id"], item_id)
-        self.assertEqual(event["items"][0]["topic"], "passport renewal")
-        self.assertEqual(event["items"][0]["text"], "t")
+        pushed, silent = data["events"]["recent"][1], data["events"]["recent"][0]
+        self.assertEqual(pushed["thread"], {"id": thread_id, "situation": "Renewing a passport",
+                                            "status": "active"})
+        self.assertEqual(pushed["move_id"], 1)
+        self.assertIsNone(silent["thread"])
+        self.assertEqual(data["events"]["threads_updated_total"], 1)
+        self.assertEqual(data["events"]["threads_replanned_total"], 2)
 
     def test_silence_reason_surfaces_as_cause(self):
         self.ledger.record_event({
@@ -211,17 +272,70 @@ class DashboardActionTests(_PluginFixture, unittest.TestCase):
         self.assertEqual(data["events"]["silence_by_cause"],
                          {"waiting for spontaneous window": 1})
 
-    def test_unknown_action_and_profile_rejected(self):
-        item_id = self._insert_item()
+    def test_unknown_action_profile_and_bad_ids_rejected(self):
+        thread_id = self._insert_thread()
         with self.assertRaises(ValueError):
-            dashboard.execute_action(self.home, "testp", "explode",
-                                     item_id=item_id)
+            dashboard.execute_action(self.home, "testp", "explode", thread_id=thread_id)
         with self.assertRaises(ValueError):
-            dashboard.execute_action(self.home, "nope", "done",
-                                     item_id=item_id)
-        with self.assertRaises(ValueError):
-            dashboard.execute_action(self.home, "testp", "done")  # no item_id
-        self.assertEqual(self._row(item_id)[0], "open")
+            dashboard.execute_action(self.home, "nope", "done", thread_id=thread_id)
+        for bad in (None, 0, -1, "x", 1.5, True):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                dashboard.execute_action(self.home, "testp", "done", thread_id=bad)
+        self.assertEqual(self._thread_row(thread_id)[0], "active")
+        self.assertEqual(self._feedback(), [])
+
+
+class DashboardOldSchemaTests(unittest.TestCase):
+    """Databases from older plugin versions are read as they are, never migrated."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pulse-dash-old-"))
+        self.db = self.tmp / "home" / "pulse-lite" / "pulse-lite.db"
+        self.db.parent.mkdir(parents=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_schema_v3_without_threads_reads_cleanly_and_stays_untouched(self):
+        conn = sqlite3.connect(str(self.db))
+        try:
+            conn.executescript("""
+                CREATE TABLE items(id INTEGER PRIMARY KEY, kind TEXT, text TEXT, evidence TEXT,
+                  due TEXT, explicit INTEGER, session_id TEXT, created_at REAL,
+                  status TEXT DEFAULT 'open');
+                INSERT INTO items(kind, text, evidence, session_id, created_at)
+                  VALUES('commitment', 'old item', 'e', 's1', 1);
+                CREATE TABLE feedback(id INTEGER PRIMARY KEY, item_id INTEGER, topic TEXT,
+                  kind TEXT, vote TEXT, created_at REAL);
+                INSERT INTO feedback(item_id, topic, kind, vote, created_at)
+                  VALUES(1, 't', 'commitment', 'meh', 1);
+                CREATE TABLE scans(session_id TEXT PRIMARY KEY, scanned_at REAL,
+                  items_found INTEGER);
+                CREATE TABLE dirty(session_id TEXT PRIMARY KEY, ended_at REAL);
+                CREATE TABLE tick_events(id INTEGER PRIMARY KEY, ts REAL, day TEXT,
+                  source TEXT, status TEXT, detail TEXT, score REAL, reason TEXT,
+                  scanned_count INTEGER, items_found INTEGER, candidate_count INTEGER,
+                  item_ids TEXT, channel TEXT);
+                PRAGMA user_version = 3;
+            """)
+            conn.execute("INSERT INTO tick_events(ts, day, source, status, detail, score,"
+                         " reason, scanned_count, items_found, candidate_count, item_ids,"
+                         " channel) VALUES(?, '', 'tick', 'empty', 'no candidates', NULL,"
+                         " '', 1, 2, 0, '[1]', '')", (time.time(),))
+            conn.commit()
+        finally:
+            conn.close()
+        before = self.db.read_bytes()
+
+        data = dashboard.profile_data("default", self.db, 24)
+        self.assertNotIn("error", data)
+        self.assertEqual((data["threads"], data["threads_by_status"], data["next_move"]),
+                         ([], {}, None))
+        event = data["events"]["recent"][0]
+        self.assertEqual((event["thread_id"], event["move_id"], event["replanned"],
+                          event["message"], event["thread"]), (None, None, 0, "", None))
+        self.assertEqual(data["events"]["threads_updated_total"], 2)
+        self.assertEqual(self.db.read_bytes(), before)
 
 
 class DashboardHTTPAndLedgerTests(_PluginFixture, unittest.TestCase):
@@ -237,20 +351,6 @@ class DashboardHTTPAndLedgerTests(_PluginFixture, unittest.TestCase):
     def tearDown(self):
         self.runtime.CTX = None
         shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def _insert_item(self, topic="acoustic panels", status="open"):
-        conn = self.store.connect()
-        try:
-            cur = conn.execute(
-                "INSERT INTO items(kind, topic, text, evidence, due, explicit,"
-                " session_id, created_at, status) VALUES('commitment', ?, 't',"
-                " 'e', NULL, 1, 's1', ?, ?)",
-                (topic, time.time(), status),
-            )
-            conn.commit()
-            return cur.lastrowid
-        finally:
-            conn.close()
 
     def _post_action(self, server, body: dict) -> tuple[int, dict]:
         port = server.server_address[1]
@@ -279,19 +379,19 @@ class DashboardHTTPAndLedgerTests(_PluginFixture, unittest.TestCase):
         return server, thread
 
     def test_http_failed_actions_and_stale_ids_return_non_200(self):
-        open_id = self._insert_item(topic="rust")
-        closed_id = self._insert_item(topic="closed topic", status="done")
+        open_id = self._insert_thread("Open thread")
+        closed_id = self._insert_thread("Closed thread", status="closed", moves=[])
         missing_id = closed_id + 9999
         server, thread = self._start_server()
         try:
-            # Stale / missing IDs return 404 ok:false across done, snooze, meh, liked
+            # Stale / missing IDs return 404 ok:false across every thread action
             for action, extra in (
-                ("done", {"item_id": closed_id}),
-                ("done", {"item_id": missing_id}),
-                ("snooze", {"item_id": closed_id, "days": 3}),
-                ("snooze", {"item_id": missing_id, "days": 3}),
-                ("meh", {"item_id": closed_id, "topic": "closed topic"}),
-                ("liked", {"item_id": missing_id, "topic": "rust"}),
+                ("done", {"thread_id": closed_id}),
+                ("stop", {"thread_id": missing_id}),
+                ("snooze", {"thread_id": closed_id, "days": 3}),
+                ("snooze", {"thread_id": missing_id, "days": 3}),
+                ("meh", {"thread_id": closed_id}),
+                ("liked", {"thread_id": missing_id}),
             ):
                 code, payload = self._post_action(
                     server, {"profile": "testp", "action": action, **extra}
@@ -300,61 +400,44 @@ class DashboardHTTPAndLedgerTests(_PluginFixture, unittest.TestCase):
                 self.assertFalse(payload["ok"])
                 self.assertEqual(payload["status"], "not_found")
 
-            invalid_id_code, invalid_id = self._post_action(
-                server, {"profile": "testp", "action": "done", "item_id": open_id + 0.5}
-            )
-            self.assertEqual(invalid_id_code, 400)
-            self.assertFalse(invalid_id["ok"])
+            for bad in ({"thread_id": open_id + 0.5}, {"thread_id": "abc"}, {}):
+                code, payload = self._post_action(
+                    server, {"profile": "testp", "action": "done", **bad})
+                self.assertEqual(code, 400, bad)
+                self.assertFalse(payload["ok"])
 
-            # Stale vote must not write any feedback rows
-            conn = sqlite3.connect(f"file:{self.db}?mode=ro", uri=True)
-            try:
-                self.assertEqual(
-                    conn.execute("SELECT COUNT(*) FROM feedback").fetchone()[0], 0
-                )
-            finally:
-                conn.close()
+            # Stale or rejected actions must not write any feedback rows
+            self.assertEqual(self._feedback(), [])
 
             # Valid action succeeds with 200 ok:true, second click is stale 404
             code1, p1 = self._post_action(
-                server, {"profile": "testp", "action": "done", "item_id": open_id}
+                server, {"profile": "testp", "action": "done", "thread_id": open_id}
             )
             self.assertEqual(code1, 200)
             self.assertTrue(p1["ok"])
+            self.assertEqual(p1["result"]["thread_id"], open_id)
             code2, p2 = self._post_action(
-                server, {"profile": "testp", "action": "done", "item_id": open_id}
+                server, {"profile": "testp", "action": "done", "thread_id": open_id}
             )
             self.assertEqual(code2, 404)
             self.assertFalse(p2["ok"])
 
             # store_error maps to HTTP 500 ok:false
-            with patch.object(
-                self.items, "close_item",
-                return_value={"status": "store_error", "error": "disk full"},
-            ):
-                code_err, p_err = self._post_action(
-                    server, {"profile": "testp", "action": "done", "item_id": open_id}
-                )
-            self.assertEqual(code_err, 500)
-            self.assertFalse(p_err["ok"])
-            self.assertEqual(p_err["status"], "store_error")
-
-            with patch.object(
-                self.items, "record_vote",
-                return_value={"status": "store_error", "error": "locked"},
-            ):
-                code_v, p_v = self._post_action(
-                    server, {"profile": "testp", "action": "liked", "topic": "rust"}
-                )
-            self.assertEqual(code_v, 500)
-            self.assertFalse(p_v["ok"])
+            for name, action in (("close", "stop"), ("vote", "liked"), ("snooze", "snooze")):
+                with patch.object(self.threads, name,
+                                  return_value={"status": "store_error", "error": "locked"}):
+                    code_err, p_err = self._post_action(
+                        server, {"profile": "testp", "action": action, "thread_id": open_id})
+                self.assertEqual(code_err, 500, action)
+                self.assertFalse(p_err["ok"])
+                self.assertEqual(p_err["status"], "store_error")
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
 
     def test_done_rolls_back_when_recording_feedback_fails(self):
-        item_id = self._insert_item()
+        thread_id = self._insert_thread()
         conn = self.store.connect()
         try:
             conn.execute("CREATE TRIGGER reject_feedback BEFORE INSERT ON feedback"
@@ -363,18 +446,18 @@ class DashboardHTTPAndLedgerTests(_PluginFixture, unittest.TestCase):
             conn.close()
 
         with self.assertRaises(dashboard.ActionError) as action:
-            dashboard.execute_action(self.home, "testp", "done", item_id=item_id)
+            dashboard.execute_action(self.home, "testp", "done", thread_id=thread_id)
         self.assertEqual(action.exception.http_status, 500)
-        self.assertEqual(self.items.recent_items()[0]["id"], item_id)
+        self.assertEqual(self._thread_row(thread_id)[0], "active")
 
     def test_manual_nudge_not_live_and_failures_are_unsent_with_retained_metadata(self):
-        item_id = self._insert_item(topic="passport renewal")
-        self.items.set_home("agent:testp:local:dm:s1")
+        thread_id = self._insert_thread("Renewing a passport")
+        self.host.set_home("agent:testp:local:dm:s1")
         digest = {
             "status": "ok", "count": 1, "text": "Hey, did you renew your passport?",
-            "item_ids": [item_id], "signal_key": "", "score": 8,
+            "thread_id": thread_id, "move_id": 1, "score": 8,
             "reason": "due soon", "candidate_count": 2,
-            "candidate": "passport renewal: Renew passport this week",
+            "candidate": "remind: Renew passport this week (Renewing a passport)",
         }
         # Manual not_live (ctx present, injection unavailable/offline)
         self.runtime.CTX = types.SimpleNamespace(inject_message=lambda *a, **kw: False)
@@ -415,7 +498,7 @@ class DashboardHTTPAndLedgerTests(_PluginFixture, unittest.TestCase):
                 self.assertEqual((msg, cand, score, reason), ("", "", None, ""))
             else:
                 self.assertEqual(msg, "Hey, did you renew your passport?")
-                self.assertEqual(cand, "passport renewal: Renew passport this week")
+                self.assertEqual(cand, "remind: Renew passport this week (Renewing a passport)")
                 self.assertEqual(score, 8.0)
                 self.assertEqual(reason, "due soon")
             # Eligible verdicts reject sent verdicts on unsent manual failures
@@ -432,6 +515,8 @@ class DashboardHTTPAndLedgerTests(_PluginFixture, unittest.TestCase):
         self.assertEqual(data["events"]["fallback_handoffs"], 0)
         for ev in data["events"]["recent"]:
             self.assertEqual(ev["delivery_state"], "unsent")
+            if ev["status"] != "no_ctx":
+                self.assertEqual(ev["thread"]["situation"], "Renewing a passport")
             self.assertEqual(ev["eligible_verdicts"], ["good_silent", "should_have_spoken"])
 
         self.runtime.CTX = types.SimpleNamespace(inject_message=lambda *a, **kw: True)
@@ -442,14 +527,17 @@ class DashboardHTTPAndLedgerTests(_PluginFixture, unittest.TestCase):
         self.assertEqual(unverified["eligible_verdicts"], [])
 
     def test_scheduled_fallback_handoff_distinguished_from_confirmed(self):
-        item_id = self._insert_item(topic="studio monitors")
+        thread_id = self._insert_thread("Choosing studio monitors")
+        with self.store.opened() as conn:
+            move_id = conn.execute("SELECT id FROM moves WHERE thread_id=?",
+                                   (thread_id,)).fetchone()[0]
         digest = {
             "status": "ok", "count": 1, "text": "Checking on those studio monitors.",
-            "item_ids": [item_id], "signal_key": "", "score": 8,
+            "thread_id": thread_id, "move_id": move_id, "score": 8,
             "reason": "timely", "candidate_count": 1,
-            "candidate": "studio monitors: Compare monitor stands",
+            "candidate": "offer: Compare monitor stands (Choosing studio monitors)",
         }
-        self.items.set_home("agent:testp:local:dm:s1")
+        self.host.set_home("agent:testp:local:dm:s1")
         now_dt = datetime(2026, 12, 8, 12, 0, tzinfo=ZoneInfo("America/Chicago"))
         settings = self.config.Settings(allow_bot_chat_fallback=True, spontaneous_jitter=False)
         Outcome = self.host.InjectionOutcome
@@ -506,6 +594,11 @@ class DashboardHTTPAndLedgerTests(_PluginFixture, unittest.TestCase):
         self.assertEqual(by_id[confirmed_id]["delivery_state"], "confirmed")
         self.assertEqual(by_id[handoff_id]["delivery_state"], "fallback_handoff")
         self.assertEqual(by_id[handoff_id]["eligible_verdicts"], [])
+        # The confirmed send is recorded on the move and starts the thread's cooldown.
+        self.assertEqual(by_id[confirmed_id]["thread"]["situation"], "Choosing studio monitors")
+        thread = data["threads"][0]
+        self.assertEqual((thread["planned"], [m["id"] for m in thread["sent"]]), ([], [move_id]))
+        self.assertIsNotNone(thread["last_nudged_at"])
 
         funnel = self.ledger.funnel(hours=24)
         self.assertEqual(funnel["confirmed_sent"], 1)
@@ -718,28 +811,30 @@ class DashboardHTTPAndLedgerTests(_PluginFixture, unittest.TestCase):
 
     def test_dashboard_exposes_tabs_filters_and_expanded_windows(self):
         for idx in range(20):
-            self._insert_item(topic=f"topic-{idx % 4}")
+            self._insert_thread(f"situation-{idx}", moves=[
+                self._move(("ask", "offer", "remind", "check_in")[idx % 4])])
         for idx in range(50):
             self.ledger.record_event({
                 "status": "empty", "score": 3 + (idx % 5),
-                "reason": f"reason-{idx}", "candidate": f"topic-{idx % 4}: item",
+                "reason": f"reason-{idx}", "candidate": f"ask: brief-{idx} (situation)",
                 "candidate_count": 1,
             })
 
         data = dashboard.profile_data("testp", self.db, 24)
-        self.assertEqual(len(data["open_items"]), 20)
+        self.assertEqual(len(data["threads"]), 20)
         self.assertEqual(len(data["events"]["recent"]), 50)
 
         html = dashboard.render_page().decode("utf-8")
         for needle in (
             'role="tablist"',
             "Overview",
-            "Tracked items",
+            '["threads", "Threads"',
             "Recent activity",
-            "itemSearch",
-            "itemTopicFilter",
-            "data-item-kind",
-            "data-item-state",
+            "threadSearch",
+            "data-thread-status",
+            "data-move-kind",
+            "data-jump-kind",
+            "thread_id: Number(id)",
             "actSearch",
             "actVerdictFilter",
             "actSourceFilter",
@@ -748,13 +843,15 @@ class DashboardHTTPAndLedgerTests(_PluginFixture, unittest.TestCase):
             "data-profile-tab",
         ):
             self.assertIn(needle, html)
+        for gone in ("Tracked items", "open_items", "item_id", "data-jump-topic", "items_found_total"):
+            self.assertNotIn(gone, html)
 
         snapshot = dashboard.render_page({"generated_at": time.time(),
                                           "home": str(self.home),
                                           "hours": 24,
                                           "profiles": [data]}).decode("utf-8")
         self.assertIn("window.__PULSE_DATA__ =", snapshot)
-        self.assertIn("Tracked items", snapshot)
+        self.assertIn("situation-19", snapshot)
 
 
 if __name__ == "__main__":

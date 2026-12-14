@@ -5,7 +5,6 @@ so a broken ledger can never change what a tick does.
 """
 from __future__ import annotations
 
-import json
 import logging
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional
@@ -59,17 +58,10 @@ def detail_prefix(detail: str) -> str:
 
 # ── recording ─────────────────────────────────────────────────────────────────
 
-def _items_found(scanned: List[Any]) -> int:
-    total = 0
-    for entry in scanned:
-        if not isinstance(entry, dict):
-            continue
-        found = entry.get("items")
-        if isinstance(found, list):
-            total += len(found)
-        elif isinstance(entry.get("items_found"), (int, float)):
-            total += int(entry["items_found"])
-    return total
+def _threads_changed(entries: List[Any]) -> int:
+    """Threads created or changed across planner results."""
+    return sum(len(e["threads"]) for e in entries
+               if isinstance(e, dict) and isinstance(e.get("threads"), list))
 
 
 def _number(value: Any, cast: Callable, default: Any) -> Any:
@@ -85,23 +77,27 @@ def record_event(result: Dict[str, Any], *, source: str = "tick") -> None:
         if not isinstance(result, dict):
             result = {"status": "error", "detail": "non-dict result"}
         scanned = result.get("scanned") if isinstance(result.get("scanned"), list) else []
+        replanned = result.get("replanned") if isinstance(result.get("replanned"), dict) else {}
         with store.transaction() as conn:
             conn.execute(
                 "INSERT INTO tick_events(ts, day, source, status, detail, score,"
-                " reason, scanned_count, items_found, candidate_count, item_ids,"
-                " channel, message, candidate) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " reason, scanned_count, items_found, candidate_count,"
+                " channel, message, candidate, thread_id, move_id, replanned)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     time.time(), clock.day_key(clock.now()), str(source or "tick"),
                     str(result.get("status") or ""),
                     str(result.get("detail") or "")[:500],
                     _number(result.get("score"), float, None),
                     str(result.get("reason") or "")[:500],
-                    len(scanned), _items_found(scanned),
+                    len(scanned), _threads_changed(scanned),
                     _number(result.get("candidate_count") or 0, int, 0),
-                    json.dumps(list(result.get("item_ids") or []), default=str),
                     str(result.get("channel") or ""),
                     str(result.get("message") or result.get("text") or result.get("digest") or "")[:900],
                     str(result.get("candidate") or "")[:300],
+                    _number(result.get("thread_id"), int, None),
+                    _number(result.get("move_id"), int, None),
+                    _threads_changed([replanned]),
                 ),
             )
     except Exception:  # noqa: BLE001 - observability must never break a tick
@@ -134,7 +130,8 @@ def new_summary() -> Dict[str, Any]:
         "silence_by_cause": {},
         "scores": {"count": 0, "min": None, "max": None, "last": None, "histogram": {}},
         "candidates_total": 0,
-        "items_found_total": 0,
+        "threads_updated_total": 0,
+        "threads_replanned_total": 0,
         "scanned_total": 0,
     }
 
@@ -173,7 +170,8 @@ def add_event(summary: Dict[str, Any], event: Dict[str, Any]) -> None:
         scores["last"] = value
         _bump(scores["histogram"], str(int(value)) if value.is_integer() else str(value))
     summary["candidates_total"] += int(event.get("candidate_count") or 0)
-    summary["items_found_total"] += int(event.get("items_found") or 0)
+    summary["threads_updated_total"] += int(event.get("items_found") or 0)
+    summary["threads_replanned_total"] += int(event.get("replanned") or 0)
     summary["scanned_total"] += int(event.get("scanned_count") or 0)
 
 
@@ -184,9 +182,11 @@ def summarize(events: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     return summary
 
 
+# `items_found` holds the threads a tick's scans created or changed (the
+# column predates threads).
 EVENT_COLUMNS = ("id", "ts", "day", "source", "status", "detail", "score", "reason",
-                 "scanned_count", "items_found", "candidate_count", "item_ids", "channel",
-                 "message", "candidate")
+                 "scanned_count", "items_found", "candidate_count", "channel",
+                 "message", "candidate", "thread_id", "move_id", "replanned")
 
 
 def event_view(event: Dict[str, Any]) -> Dict[str, Any]:
@@ -237,7 +237,8 @@ def funnel(hours: int = 24) -> Dict[str, Any]:
         "confirmed_sent": summary["confirmed_sent"],
         "fallback_handoffs": summary["fallback_handoffs"],
         "candidates_total": summary["candidates_total"],
-        "items_found_total": summary["items_found_total"],
+        "threads_updated_total": summary["threads_updated_total"],
+        "threads_replanned_total": summary["threads_replanned_total"],
         "scanned_total": summary["scanned_total"],
         "recent_events": [event_view(e) for e in reversed(events[-20:])],
     })

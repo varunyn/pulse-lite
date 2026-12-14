@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from . import pacing
+from . import pacing, signals
 
 _TRUE = (True, "true", "on", "yes", 1)
 _FALSE = (False, "false", "off", "no", 0)
@@ -32,6 +32,13 @@ def _int(low: int, high: int) -> Callable[[Any, int], int]:
         except (TypeError, ValueError):
             return default
         return max(low, min(high, parsed))
+    return parse
+
+
+def _choice(options: Tuple[str, ...]) -> Callable[[Any, str], str]:
+    def parse(value: Any, default: str) -> str:
+        value = value.strip().lower() if isinstance(value, str) else value
+        return value if value in options else default
     return parse
 
 
@@ -60,6 +67,7 @@ class Settings:
     allow_bot_chat_fallback: bool = True
     allow_push_fallback: bool = True
     serendipity_enabled: bool = True
+    memory_source: str = "auto"
     vault_path: Optional[str] = None
     vault_include_paths: Optional[Tuple[str, ...]] = None
     spontaneous_jitter: bool = True
@@ -97,6 +105,7 @@ _PARSERS: Dict[str, Callable[[Any, Any], Any]] = {
     "allow_bot_chat_fallback": _bool,
     "allow_push_fallback": _bool,
     "serendipity_enabled": _bool,
+    "memory_source": _choice(signals.MEMORY_SOURCES),
     "vault_path": _optional_str,
     "vault_include_paths": _path_list,
     "spontaneous_jitter": _bool,

@@ -36,9 +36,8 @@ pkg = _load_package()
 clock = importlib.import_module(f"{PKG_NAME}.core.clock")
 config = importlib.import_module(f"{PKG_NAME}.core.config")
 engine = importlib.import_module(f"{PKG_NAME}.core.engine")
-extraction = importlib.import_module(f"{PKG_NAME}.core.extraction")
+planner = importlib.import_module(f"{PKG_NAME}.core.planner")
 host = importlib.import_module(f"{PKG_NAME}.core.host")
-items = importlib.import_module(f"{PKG_NAME}.core.items")
 paths = importlib.import_module(f"{PKG_NAME}.core.paths")
 runtime = importlib.import_module(f"{PKG_NAME}.core.runtime")
 signals = importlib.import_module(f"{PKG_NAME}.core.signals")
@@ -62,8 +61,7 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
             patch.object(runtime, "CTX", None),
             patch.object(host, "ROUTE_VERIFY_SECONDS", 0.15),
             patch.object(host, "ROUTE_POLL_SECONDS", 0.02),
-            patch.object(signals, "gather_mnemosyne_memories", lambda *a, **k: []),
-            patch.object(signals, "gather_past_session_topics", lambda *a, **k: []),
+            patch.object(signals, "gather_memories", lambda *a, **k: []),
             patch.object(signals, "gather_vault_signals", lambda *a, **k: []),
             patch.object(signals, "gather_local_signals", lambda *a, **k: []),
         ):
@@ -72,7 +70,7 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
         self.session_key = "agent:daily:local:dm:s1"
         self.session_id = "s1"
         self._init_full_state_db()
-        items.set_home(self.session_key)
+        host.set_home(self.session_key)
 
     def _patch(self, target, name, value):
         patcher = patch.object(target, name, value)
@@ -157,7 +155,7 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
             "status": "ok",
             "count": 1,
             "text": nudge,
-            "item_ids": [],
+            "move_id": 1, "thread_id": 1,
             "score": 9,
         })
         pushed = []
@@ -329,14 +327,14 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
 
         def fake_llm(**kw):
             captured_prompts.append(kw["messages"][0]["content"])
-            return {"choices": [{"message": {"content": '{"items": []}'}}]}
+            return {"choices": [{"message": {"content": '{"threads": []}'}}]}
 
         aux.call_llm = fake_llm
         with patch.dict(sys.modules, {"agent": types.ModuleType("agent"), "agent.auxiliary_client": aux}):
             self._patch(transcripts, "export_messages",
                         lambda sid: (s1_messages if sid == "s1" else s2_messages, True))
-            res_s1 = extraction.scan_session("s1")
-            res_s2 = extraction.scan_session("s2")
+            res_s1 = planner.scan_session("s1")
+            res_s2 = planner.scan_session("s2")
 
         self.assertEqual(res_s1["status"], "ok")
         self.assertEqual(res_s1["messages"], 2)
@@ -350,10 +348,7 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
     def test_export_messages_preserves_hermes_durable_metadata_and_excludes_without_db_row(self):
         nudge = "Your Hawaii list has some tempting new additions."
         plugin_pmid = json.dumps(["plugin", "pulse-lite", self.session_key, "nonce-export"])
-        export_line = json.dumps(
-            {
-                "id": "s-export",
-                "messages": [
+        stored = [
                     {
                         "id": 28958,
                         "session_id": "s-export",
@@ -388,11 +383,23 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
                         "content": "I will put Please Come Again on your Saturday plan.",
                         "timestamp": 1796784103.0,
                     },
-                ],
-            }
-        )
-        fake_proc = types.SimpleNamespace(returncode=0, stdout=export_line + "\n", stderr="")
-        with patch.object(transcripts.subprocess, "run", return_value=fake_proc):
+        ]
+        import contextlib
+        import sys
+
+        class Read:
+            def __init__(self, view=None):
+                self.view = view
+
+        rows = [types.SimpleNamespace(as_wire_row=lambda m=m: m) for m in stored]
+        reader = types.SimpleNamespace(messages=types.SimpleNamespace(
+            read_transcript=lambda sid, request: rows if sid == "s-export" else ()))
+        persistence = types.SimpleNamespace(TranscriptRead=Read,
+                                            TranscriptView=types.SimpleNamespace(ALL="all"))
+        with patch.dict(sys.modules, {"persistence": types.ModuleType("persistence"),
+                                      "persistence.conversation": types.ModuleType("persistence.conversation"),
+                                      "persistence.conversation.messages": persistence}), \
+                patch.object(transcripts, "_reader", lambda: contextlib.nullcontext(reader)):
             exported, ok = transcripts.export_messages("s-export")
         self.assertTrue(ok)
         self.assertEqual(exported[0]["id"], 28958)
@@ -423,7 +430,7 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
         runtime.CTX = types.SimpleNamespace(inject_message=lambda *a, **k: True)
         self._patch(clock, "now", lambda: NOW_DT)
         self._patch(engine, "compose", lambda *_a, **_kw: {
-            "status": "ok", "count": 1, "text": "Nudge when state db missing", "item_ids": [],
+            "status": "ok", "count": 1, "text": "Nudge when state db missing", "move_id": 1, "thread_id": 1,
         })
         pushed = []
         result = run_tick(inject=runtime.injector(), spontaneous_jitter=False,
@@ -515,3 +522,52 @@ class TestDeliveryAndExclusionRegressions(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PushSessionContextTest(unittest.TestCase):
+    """A push is a standalone delivery: it never inherits the asking turn's
+    or a stale session id, and it keeps the profile."""
+
+    def setUp(self):
+        import contextvars as cv
+        self.session_id = cv.ContextVar("HERMES_SESSION_ID", default=None)
+        self.profile = cv.ContextVar("HERMES_SESSION_PROFILE", default=None)
+        self.session_id.set("asking-turn-session")
+        self.profile.set("daily")
+        self.seen = {}
+
+    def send(self, session_context):
+        import sys
+        import types
+
+        def send_message_tool(args):
+            self.seen.update(session_id=self.session_id.get(), profile=self.profile.get(),
+                             target=args["target"])
+            return json.dumps({"success": True})
+
+        gateway = types.ModuleType("gateway")
+        gateway.session_context = session_context
+        fakes = {
+            "gateway": gateway,
+            "gateway.session_context": session_context,
+            "gateway.outbound": types.ModuleType("gateway.outbound"),
+            "gateway.outbound.send": types.SimpleNamespace(send_message_tool=send_message_tool),
+        }
+        with patch.dict(sys.modules, fakes):
+            self.assertTrue(host.push("hello"))
+        self.assertEqual(self.seen, {"session_id": "", "profile": "daily", "target": "push"})
+        self.assertEqual((self.session_id.get(), self.profile.get()), ("asking-turn-session", "daily"))
+
+    def test_uses_the_hosts_delivery_mask(self):
+        import contextlib
+        import types
+
+        @contextlib.contextmanager
+        def mask_session_context():
+            token = self.session_id.set("")
+            try:
+                yield
+            finally:
+                self.session_id.reset(token)
+
+        self.send(types.SimpleNamespace(mask_session_context=mask_session_context))
