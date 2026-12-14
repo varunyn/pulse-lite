@@ -30,6 +30,9 @@ MAX_THREADS_PER_REPLY = 8
 MAX_MOVES = 3
 MAX_FACTS = 8
 MAX_UNKNOWNS = 5
+MAX_STEPS = 8
+TITLE_CHARS = 60
+STEP_CHARS = 120
 TEXT_CHARS = 400
 FACT_CHARS = 200
 REPLAN_BATCH = 8
@@ -48,9 +51,11 @@ A thread is one ongoing situation in the user's life that a well-timed message c
 
 _FIELDS = f"""Thread fields:
 - "id": the id of an existing thread these lines continue, or null for a new thread. Update an existing thread rather than creating a near-duplicate.
+- "title": a short name for the thread, 2-6 words, as the user would call it (for example "Hawaii trip").
 - "situation": 1-2 sentences, third person, on what is going on now.
 - "known": facts established in chat that matter for helping (at most {MAX_FACTS}). Only what was actually said; never guess.
 - "unknown": open details that would change what help is useful, most important first (at most {MAX_UNKNOWNS}).
+- "steps": the concrete things that need to happen for this to go well, as a checklist the user could tick off, in order (at most {MAX_STEPS}), each {{"text": short imperative phrase, "done": true or false}}. Mark a step done only when the chat shows it happened. Keep the wording of existing steps unchanged so their ticks carry over; a step the user ticked stays done. Return the whole list, or leave the key out to keep it.
 - "horizon": "YYYY-MM-DD", "YYYY-MM-DD..YYYY-MM-DD", "ongoing", or "none". Use a date only when one was said or resolves unambiguously from what was said.
 - "review_at": "YYYY-MM-DD", when to look at this thread again even if the user says nothing (for example shortly before the horizon, or when a check-in would feel natural; within a few days while the horizon is near).
 - "status": "active"; "dormant" when nothing is worth doing until the user brings it up again; "closed" when it finished, was dropped, or the user declined help (then add "closed_reason").
@@ -130,6 +135,19 @@ def _texts(value: Any, count: int) -> Optional[List[str]]:
     return [t for t in (_text(v, FACT_CHARS) for v in value) if t][:count]
 
 
+def _steps(value: Any) -> Optional[List[Dict[str, Any]]]:
+    """The checklist as [{"text", "done"}], at most MAX_STEPS distinct texts;
+    None when the key is missing or not a list (the stored steps stay)."""
+    if not isinstance(value, list):
+        return None
+    out: List[Dict[str, Any]] = []
+    for entry in value:
+        text = _text(entry.get("text"), STEP_CHARS) if isinstance(entry, dict) else None
+        if text and all(s["text"] != text for s in out):
+            out.append({"text": text, "done": entry.get("done") is True})
+    return out[:MAX_STEPS]
+
+
 def _parse_move(entry: Any, now: float) -> Optional[Move]:
     if not isinstance(entry, dict) or entry.get("kind") not in threads.KINDS:
         return None
@@ -167,6 +185,12 @@ def _parse_thread(entry: Any, *, valid_ids: Set[int], lines: Optional[List[str]]
             return None
 
     fields: Dict[str, Any] = {}
+    title = _text(entry.get("title"), TITLE_CHARS)
+    if title:
+        fields["title"] = title
+    steps = _steps(entry.get("steps"))
+    if steps is not None:
+        fields["steps"] = steps
     situation = _text(entry.get("situation"), TEXT_CHARS)
     if situation:
         fields["situation"] = situation

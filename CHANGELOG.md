@@ -8,11 +8,18 @@ from `v0.5.1` on are git tags; the intermediate `0.2.1`–`0.3.3` versions and
 `0.5.0` were deployment milestones of the same codebase and are listed here so the history stays in one place. Releases
 are published automatically from this file (see README, "Releasing").
 
-## [Unreleased]
+## [0.6.0] - 2026-12-14
 
 ### Added
-- Dashboard **Goals** tab (now the default): each active thread as a card with its horizon countdown, a checklist of open unknowns (☐) and settled facts (☑), and its next planned move; resting goals and recently cleared ones below.
+- Goals have a **title** and **steps**. The planner gives every thread a short title and a checklist of concrete steps (`{text, done}`, at most 8) and keeps both current on each scan and re-plan. Steps stay generic: the planner decides what a situation needs.
+- Steps can be ticked and unticked on the dashboard's Goals tab (`threads.set_step`, dashboard action `step`). A plan never unticks a step: a step that is done stays done until the user unticks it. A tick is not a vote and does not touch the feedback history.
+- `/pulselite threads` shows each thread's title and step progress.
+- Dashboard **Goals** tab (now the default): each active thread as a card with its title, horizon countdown, steps with progress, open questions (`unknown`), settled facts (`known`, folded), and its next planned move; resting goals and recently cleared ones below.
 - Dashboard **Feed** tab: what is coming up, then the messages that reached the user in the last 14 days and the goals that were cleared, newest first. Messages about threads that no longer exist (deleted chats) are left out.
+
+### Changed
+- Schema v7 adds `threads.title` and `threads.steps`. The upgrade sets `review_at` to now for every active thread, so the next tick re-plans them (one batched call per profile) and each gets a title and steps.
+- Planner output grows by a title and up to 8 short steps per updated thread. The number of model calls is unchanged.
 
 ## [0.5.1] - 2026-12-14
 

@@ -1,6 +1,6 @@
 # Design: threads and moves
 
-Status: v0.5.0 implemented (threads and text moves) · v0.5.1 implemented in part (engaged/ignored outcomes, response profile, gate `why_now`) · v0.5.2 planned
+Status: v0.5.0 implemented (threads and text moves) · v0.5.1 implemented in part (engaged/ignored outcomes, response profile, gate `why_now`) · v0.5.2 planned · v0.6.0 implemented (goal titles and steps)
 
 ## Problem
 
@@ -57,9 +57,11 @@ message could help with. The model writes every field in its own words.
 
 | Field | Meaning |
 | --- | --- |
+| `title` | A short name for the thread, 2–6 words ("Hawaii trip"). Since v0.6.0. |
 | `situation` | One or two sentences: what is going on. |
 | `known` | Short list of facts already established in chat. |
 | `unknown` | Short list of open details that would change what help is useful. |
+| `steps` | The checklist of concrete things that need to happen, each `{text, done}` (at most 8). The planner writes and updates it, and the user can tick or untick a step from the dashboard. A plan never unticks a step: `threads.apply` keeps every done step done, and only the user's `set_step` clears one. Since v0.6.0. |
 | `horizon` | A date or window when one exists (`YYYY-MM-DD`, `YYYY-MM-DD..YYYY-MM-DD`), or `ongoing`, or `none`. |
 | `review_at` | When the planner wants to look at this thread again even if nothing is said. The model picks it. |
 | `status` | `active`, `dormant`, or `closed` (with a closing reason). |
@@ -256,7 +258,7 @@ New:
 - `MAX_ACTIVE_THREADS` (default 60). Beyond that, the least recently active
   threads go dormant.
 
-## Data model (schema v5)
+## Data model (schema v5; v7 adds `threads.title` and `threads.steps`)
 
 New tables in `store.py`:
 

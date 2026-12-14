@@ -92,7 +92,9 @@ def _cmd_threads() -> str:
     for t in found:
         nxt = t["planned"][0] if t["planned"] else None
         upcoming = f" — next: {nxt['kind']} from {nxt['not_before']}" if nxt else ""
-        lines.append(f"#{t['id']} {t['situation'][:120]}{upcoming}")
+        steps = t["steps"]
+        progress = f" [{sum(s['done'] for s in steps)}/{len(steps)} steps]" if steps else ""
+        lines.append(f"#{t['id']} {t['title'] or t['situation'][:120]}{progress}{upcoming}")
     return "Pulse-lite threads:\n" + "\n".join(lines)
 
 

@@ -111,6 +111,27 @@ class DashboardActionTests(_PluginFixture, unittest.TestCase):
         import shutil as _sh
         _sh.rmtree(self.tmp, ignore_errors=True)
 
+    def test_step_action_ticks_through_the_plugin(self):
+        thread_id = self._insert_thread()
+        update = self.threads.ThreadUpdate(thread_id, {
+            "title": "Japan trip", "steps": [{"text": "Book flights", "done": False}]})
+        with self.store.transaction() as conn:
+            self.threads.apply(conn, [update], now=time.time())
+        result = dashboard.execute_action(self.home, "testp", "step", thread_id=thread_id,
+                                          step="Book flights", done=True)
+        self.assertEqual((result["status"], result["done"]), ("ok", True))
+        thread = dashboard.profile_data("testp", self.db, 24)["threads"][0]
+        self.assertEqual((thread["title"], thread["steps"]),
+                         ("Japan trip", [{"text": "Book flights", "done": True}]))
+        with self.assertRaises(dashboard.ActionError) as stale:
+            dashboard.execute_action(self.home, "testp", "step", thread_id=thread_id,
+                                     step="Book a hotel", done=True)
+        self.assertEqual(stale.exception.http_status, 404)
+        with self.assertRaises(ValueError):
+            dashboard.execute_action(self.home, "testp", "step", thread_id=thread_id,
+                                     step="Book flights", done="yes")
+        self.assertEqual(self._feedback(), [])  # a tick is not a vote
+
     def test_done_closes_thread_and_records_feedback(self):
         thread_id = self._insert_thread()
         result = dashboard.execute_action(self.home, "testp", "done", thread_id=thread_id)

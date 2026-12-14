@@ -200,6 +200,21 @@ class TestParsePlan(ThreadsTestCase):
         self.assertEqual(cleared.moves, ())
 
 
+    def test_title_and_steps_are_parsed_strictly(self):
+        (update,), _ = self.parse({"threads": [{
+            "id": 4, "title": "  Denver move  ", "evidence": self.EVIDENCE,
+            "steps": [{"text": "Book movers", "done": True}, {"text": "Book movers", "done": False},
+                      {"text": "Find an apartment", "done": "yes"}, "Pack", {"text": ""}, {"done": True},
+                      *({"text": f"step {i}"} for i in range(10))]}]}, valid_ids={4})
+        self.assertEqual(update.fields["title"], "Denver move")
+        steps = update.fields["steps"]
+        self.assertEqual(steps[:2], [{"text": "Book movers", "done": True},
+                                     {"text": "Find an apartment", "done": False}])
+        self.assertEqual(len(steps), planner.MAX_STEPS)
+        (kept,), _ = self.parse({"threads": [{"id": 4, "evidence": self.EVIDENCE, "steps": "none"}]},
+                                valid_ids={4})
+        self.assertNotIn("steps", kept.fields)  # not a list: the stored steps stay
+
 class TestApplyAndQueries(ThreadsTestCase):
     def update(self, thread_id=None, *, moves=None, evidence="", **fields):
         return threads.ThreadUpdate(thread_id=thread_id, fields=fields, moves=moves, evidence=evidence)
@@ -325,6 +340,28 @@ class TestApplyAndQueries(ThreadsTestCase):
         self.assertEqual(threads.feedback_summary(conn),
                          "meh(Gamma); snooze(Gamma); stop(Beta); done(Alpha)")
 
+    def test_a_plan_never_unticks_a_step_but_the_user_can(self):
+        tid = self.thread("Moving to Denver.")
+        step = lambda text, done=False: {"text": text, "done": done}  # noqa: E731
+        plan = lambda *steps: threads.ThreadUpdate(tid, {"steps": list(steps)})  # noqa: E731
+        conn = self.conn()
+        threads.apply(conn, [plan(step("Book movers"), step("Find an apartment"))], now=self.now)
+        conn.commit()
+        self.assertEqual(threads.set_step(tid, "Book movers", True)["status"], "ok")
+        self.assertEqual(threads.set_step(tid, "Sell the couch", True)["status"], "not_found")
+        # The next plan forgets the tick and rewords a step: the tick holds.
+        threads.apply(conn, [plan(step("Book movers"), step("Find a flat"), step("Pack", True))],
+                      now=self.now)
+        conn.commit()
+        self.assertEqual(threads.get(conn, tid)["steps"],
+                         [step("Book movers", True), step("Find a flat"), step("Pack", True)])
+        self.assertEqual(threads.set_step(tid, "Pack", False)["status"], "ok")
+        self.assertEqual(threads.get(conn, tid)["steps"][2], step("Pack"))
+        self.assertEqual(threads.feedback_summary(conn), "none yet")  # ticks are not votes
+        self.assertEqual(threads.index(conn)[0]["steps"][0], step("Book movers", True))
+        threads.close(tid)
+        self.assertEqual(threads.set_step(tid, "Find a flat", True)["status"], "not_found")
+
     def test_index_lists_open_threads_active_first_with_planned_moves(self):
         dormant = self.thread("Resting", status="dormant", touched_at=self.now)
         active = self.thread("Going", touched_at=self.now - DAY)
@@ -437,8 +474,24 @@ class TestMigrationToThreads(ThreadsTestCase):
         conn = self.conn()
         self.assertEqual(self.moves_of(1), [("inform", "superseded")])
         self.assertEqual(self.moves_of(2), [("ask", "planned")])
-        self.assertEqual([t["id"] for t in threads.due_for_review(conn, self.now, 10)], [1])
+        # v5 re-plans the thread that lost its tool move; v7 then re-plans
+        # every active thread so each gains a title and steps.
+        self.assertEqual([t["id"] for t in threads.due_for_review(conn, self.now, 10)], [1, 2])
         self.assertNotIn("needs_tools", {r[1] for r in conn.execute("PRAGMA table_info(moves)")})
+
+    def test_v6_threads_gain_title_and_steps_and_active_ones_are_replanned(self):
+        active = self.thread("Going", review_at=self.now + 9 * DAY)
+        dormant = self.thread("Resting", status="dormant", review_at=self.now + 9 * DAY)
+        conn = self.conn()
+        conn.execute("ALTER TABLE threads DROP COLUMN title")
+        conn.execute("ALTER TABLE threads DROP COLUMN steps")
+        conn.execute("PRAGMA user_version = 6")
+        conn.commit()
+        conn = self.conn()
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], store.SCHEMA_VERSION)
+        self.assertEqual((threads.get(conn, active)["title"], threads.get(conn, active)["steps"]), ("", []))
+        self.assertEqual([t["id"] for t in threads.due_for_review(conn, self.now, 10)], [active])
+        self.assertGreater(threads.get(conn, dormant)["review_at"], self.now)
 
     def test_v3_items_become_threads_and_promises_are_dropped(self):
         db_path = Path(self.tmp) / "pulse-lite" / "pulse-lite.db"
