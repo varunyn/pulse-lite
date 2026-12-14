@@ -1,4 +1,4 @@
-"""Gateway adapters: home-chat injection (verified) and phone push.
+"""Gateway adapters: the home chat, verified home-chat injection, and phone push.
 
 Pulse-lite never talks to a push relay and never owns pairing or crypto: the
 push sender goes through Hermes' outbound `push` platform, and the mobile
@@ -9,13 +9,11 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import time
 from enum import Enum
-from typing import Any, Callable, Optional, Tuple
-from urllib.parse import urlsplit
+from typing import Any, Callable, Dict, Optional
 
-from . import hermes_state, paths, transcripts
+from . import hermes_state, paths, store, transcripts
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +40,38 @@ class InjectionOutcome(Enum):
 Injector = Callable[[str], InjectionOutcome]
 PushSender = Callable[[str], bool]
 
+
+# ── home chat ─────────────────────────────────────────────────────────────────
+
+def set_home(session_key: str) -> Dict[str, Any]:
+    if not session_key:
+        return {"status": "no_key"}
+    try:
+        with store.transaction() as conn:
+            conn.execute("DELETE FROM home")
+            conn.execute("INSERT INTO home(session_key, set_at) VALUES(?, ?)",
+                         (session_key, time.time()))
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "store_error", "error": str(exc)[:200]}
+    return {"status": "ok", "session_key": session_key[:12] + "…"}
+
+
+def get_home() -> Optional[str]:
+    try:
+        with store.opened() as conn:
+            row = conn.execute("SELECT session_key FROM home LIMIT 1").fetchone()
+    except Exception:  # noqa: BLE001
+        return None
+    return str(row[0]) if row and row[0] else None
+
+
+def home_info(conn) -> Optional[Dict[str, Any]]:
+    """The redacted home chat for status output."""
+    row = conn.execute("SELECT session_key, set_at FROM home LIMIT 1").fetchone()
+    return {"session_key": row[0][:12] + "…", "set_at": row[1]} if row else None
+
+
+# ── injection ─────────────────────────────────────────────────────────────────
 
 def effective_injection_allowed(ctx: Any) -> Optional[bool]:
     """The host's effective injection permission (managed settings included),
@@ -94,16 +124,29 @@ def make_injector(ctx: Any, session_key: str) -> Injector:
     return inject
 
 
+def _sessionless(send: Callable[[], Any]) -> Any:
+    """Run *send* outside any chat session, keeping the profile.
+
+    A pulse-lite push belongs to no chat, but it may run inside an agent turn
+    (`pulselite_nudge`) or, unbound, where Hermes' session lookups would fall
+    back to the `HERMES_SESSION_ID` the last agent start left in `os.environ`.
+    Either way the push would be filed under an unrelated chat instead of as
+    a standalone delivery. Hermes owns this mask for its own out-of-turn
+    deliveries (`mask_session_context`, Hermes 1.0.4+).
+    """
+    from gateway.session_context import mask_session_context  # type: ignore
+
+    with mask_session_context():
+        return send()
+
+
 def push(text: str) -> bool:
     """Send *text* through the Hermes `push` platform. Never raises; False
     when the platform is missing or refuses."""
     try:
         from gateway.outbound.send import send_message_tool  # type: ignore
-    except Exception:  # noqa: BLE001 - older host without the outbound seam
-        logger.debug("pulse-lite: gateway.outbound.send unavailable; push fallback off")
-        return False
-    try:
-        raw = send_message_tool({"target": "push", "message": text})
+
+        raw = _sessionless(lambda: send_message_tool({"target": "push", "message": text}))
         result = json.loads(raw) if isinstance(raw, str) else raw
     except Exception:  # noqa: BLE001
         logger.exception("pulse-lite: push send failed")
@@ -117,54 +160,15 @@ def push(text: str) -> bool:
 
 # ── push configuration (status only) ──────────────────────────────────────────
 
-def _relay_url_usable(relay_url: str) -> bool:
-    """https anywhere, plain http only to loopback (the connector's rule)."""
+def push_configured() -> Optional[bool]:
+    """Whether the push platform can send for this profile, as the push
+    plugin itself answers it (its registered `check_fn`); None when no push
+    platform is registered in this process."""
     try:
-        parts = urlsplit(str(relay_url or "").strip())
-        host = parts.hostname or ""
-    except ValueError:
+        from gateway.platform_registry import platform_registry  # type: ignore
+
+        entry = platform_registry.get("push")
+        return None if entry is None else bool(entry.check_fn())
+    except Exception:  # noqa: BLE001 - a broken push plugin is not configured
+        logger.debug("pulse-lite: push platform check failed", exc_info=True)
         return False
-    return bool(host) and (parts.scheme == "https"
-                           or (parts.scheme == "http" and host in {"127.0.0.1", "localhost", "::1"}))
-
-
-def _dotenv(path) -> dict:
-    values = {}
-    try:
-        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                name, value = line.split("=", 1)
-                values[name.strip()] = value.strip().strip('"').strip("'")
-    except OSError:
-        pass
-    return values
-
-
-def _push_relay_settings() -> Tuple[str, str]:
-    """(relay_url, install_key) resolved the way the push plugins do:
-    `platforms.push` in config.yaml, then the environment / profile `.env`,
-    then the app pairing file. Values never leave this process."""
-    hermes_home = paths.home()
-    push_cfg = paths.section(paths.read_config(), "platforms", "push")
-    url = str(push_cfg.get("relay_url") or "").strip()
-    key = str(push_cfg.get("install_key") or "").strip()
-    if not url or not key:
-        env = _dotenv(hermes_home / ".env")
-        url = url or os.environ.get("HERMES_MOBILE_PUSH_RELAY_URL") or env.get("HERMES_MOBILE_PUSH_RELAY_URL", "")
-        key = key or os.environ.get("HERMES_MOBILE_PUSH_INSTALL_KEY") or env.get("HERMES_MOBILE_PUSH_INSTALL_KEY", "")
-    if not url or not key:
-        try:
-            pairing = hermes_home / "plugin-data" / "hermes-mobile-push" / "pairing.json"
-            stored = json.loads(pairing.read_text(encoding="utf-8")) or {}
-            url = url or str(stored.get("relay_url") or "").strip()
-            key = key or str(stored.get("install_key") or "").strip()
-        except Exception:  # noqa: BLE001 - no pairing file is the common case
-            pass
-    return url, key
-
-
-def push_configured() -> bool:
-    """Whether mobile push can send for this profile (presence only)."""
-    url, key = _push_relay_settings()
-    return bool(key) and _relay_url_usable(url)

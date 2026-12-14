@@ -5,13 +5,15 @@ in `PRAGMA user_version`); later connections skip all DDL.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
+import time
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Callable, Dict, Iterator, Tuple, Union
 
 from . import paths
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 _TABLES = (
     # Sessions that ended and still need a scan. A failed scan is retried
@@ -19,7 +21,29 @@ _TABLES = (
     "CREATE TABLE IF NOT EXISTS dirty("
     " session_id TEXT PRIMARY KEY, ended_at REAL NOT NULL,"
     " attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0)",
-    # Follow-ups extracted from sessions.
+    # Ongoing situations in the user's life, maintained by the planner.
+    "CREATE TABLE IF NOT EXISTS threads("
+    " id INTEGER PRIMARY KEY AUTOINCREMENT, situation TEXT NOT NULL,"
+    " known TEXT NOT NULL DEFAULT '[]', unknown TEXT NOT NULL DEFAULT '[]',"
+    " horizon TEXT NOT NULL DEFAULT 'none', review_at REAL NOT NULL DEFAULT 0,"
+    " status TEXT NOT NULL DEFAULT 'active', closed_reason TEXT NOT NULL DEFAULT '',"
+    " snooze_until REAL NOT NULL DEFAULT 0, created_at REAL NOT NULL,"
+    " updated_at REAL NOT NULL, touched_at REAL NOT NULL, last_nudged_at REAL)",
+    # The sessions (and the words) a thread was built from.
+    "CREATE TABLE IF NOT EXISTS thread_sessions("
+    " thread_id INTEGER NOT NULL, session_id TEXT NOT NULL, evidence TEXT NOT NULL,"
+    " PRIMARY KEY(thread_id, session_id))",
+    # Possible messages for a thread. A re-plan supersedes the planned ones;
+    # sent moves are history and never rewritten.
+    "CREATE TABLE IF NOT EXISTS moves("
+    " id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id INTEGER NOT NULL,"
+    " kind TEXT NOT NULL, brief TEXT NOT NULL, why TEXT NOT NULL DEFAULT '',"
+    " not_before REAL NOT NULL, expires REAL NOT NULL,"
+    " state TEXT NOT NULL DEFAULT 'planned',"
+    " created_at REAL NOT NULL, sent_at REAL, outcome TEXT NOT NULL DEFAULT '',"
+    " event_id INTEGER)",
+    # Legacy follow-ups (schema <= 3). Read-only since v0.5: migrated to
+    # threads and kept one release for dashboard history.
     "CREATE TABLE IF NOT EXISTS items("
     " id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,"
     " text TEXT NOT NULL, evidence TEXT NOT NULL, due TEXT,"
@@ -64,15 +88,13 @@ _TABLES = (
     # The day's spontaneous send window.
     "CREATE TABLE IF NOT EXISTS jitter_targets("
     " day TEXT PRIMARY KEY, target_ts REAL NOT NULL)",
-    # Item / topic votes (done, cancelled, snooze, liked, meh).
+    # Thread votes (done, stop, snooze, liked, meh). item_id/topic/kind are
+    # from schema <= 3 votes.
     "CREATE TABLE IF NOT EXISTS feedback("
     " id INTEGER PRIMARY KEY AUTOINCREMENT,"
     " item_id INTEGER, topic TEXT NOT NULL DEFAULT '',"
     " kind TEXT NOT NULL DEFAULT '', vote TEXT NOT NULL,"
-    " created_at REAL NOT NULL)",
-    # Serendipity signals already used, with their cooldown start.
-    "CREATE TABLE IF NOT EXISTS signals_seen("
-    " signal_key TEXT PRIMARY KEY, seen_at REAL NOT NULL)",
+    " created_at REAL NOT NULL, thread_id INTEGER)",
 )
 
 # Columns added after a table's first release, in release order.
@@ -91,7 +113,11 @@ _ADDED_COLUMNS = {
     "tick_events": (
         ("message", "TEXT NOT NULL DEFAULT ''"),
         ("candidate", "TEXT NOT NULL DEFAULT ''"),
+        ("thread_id", "INTEGER"),
+        ("move_id", "INTEGER"),
+        ("replanned", "INTEGER NOT NULL DEFAULT 0"),
     ),
+    "feedback": (("thread_id", "INTEGER"),),
 }
 
 # Backfills that run once, when their column is first added.
@@ -101,13 +127,49 @@ _BACKFILLS = {
         "UPDATE items SET last_nudged_at = created_at WHERE status = 'delivered'",
 }
 
+def _items_to_threads(conn: sqlite3.Connection) -> None:
+    """v4: each active non-promise item becomes a thread with no moves and a
+    past `review_at`, so the first tick re-plans it. Hermes' own promises are
+    not carried over: they were never something a message could deliver."""
+    now = time.time()
+    rows = conn.execute(
+        "SELECT id, text, evidence, due, session_id, created_at FROM items"
+        " WHERE status IN ('open', 'delivered') AND kind != 'promise' ORDER BY id"
+    ).fetchall()
+    for _item_id, text, evidence, due, session_id, created_at in rows:
+        horizon = due[:10] if isinstance(due, str) and len(due) >= 10 else "none"
+        thread_id = conn.execute(
+            "INSERT INTO threads(situation, known, horizon, review_at, created_at,"
+            " updated_at, touched_at) VALUES(?, ?, ?, 0, ?, ?, ?)",
+            (text, json.dumps([evidence], ensure_ascii=False), horizon,
+             created_at, now, created_at),
+        ).lastrowid
+        conn.execute(
+            "INSERT OR IGNORE INTO thread_sessions(thread_id, session_id, evidence) VALUES(?, ?, ?)",
+            (thread_id, session_id, evidence),
+        )
+
+
+def _drop_tool_moves(conn: sqlite3.Connection) -> None:
+    """v5: moves are sendable from text alone. Planned `inform` moves (which
+    needed tools and could never be sent) are superseded and their threads
+    re-planned on the next tick, and the `needs_tools` column goes."""
+    conn.execute("UPDATE threads SET review_at = 0 WHERE id IN"
+                 " (SELECT thread_id FROM moves WHERE state='planned' AND kind='inform')")
+    conn.execute("UPDATE moves SET state='superseded' WHERE state='planned' AND kind='inform'")
+    if "needs_tools" in {r[1] for r in conn.execute("PRAGMA table_info(moves)")}:
+        conn.execute("ALTER TABLE moves DROP COLUMN needs_tools")
+
+
 # One-time data repairs, run when a database is upgraded past the version.
-_DATA_UPGRADES = {
+_DATA_UPGRADES: Dict[int, Tuple[Union[str, Callable[[sqlite3.Connection], None]], ...]] = {
     # Older manual nudges could record channel 'fallback' on a not_live row,
     # though a manual nudge never hands off to Bot Chat. Clear it so every
     # fallback channel means a real handoff.
     2: ("UPDATE tick_events SET channel = '' WHERE source = 'nudge'"
         " AND channel IN ('fallback', 'fallback_handoff')",),
+    4: (_items_to_threads, "DROP TABLE IF EXISTS signals_seen"),
+    5: (_drop_tool_moves,),
 }
 
 _INDEXES = (
@@ -121,6 +183,8 @@ _INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_tick_feedback_event_id ON tick_feedback(event_id)",
     "CREATE INDEX IF NOT EXISTS idx_tick_events_ts ON tick_events(ts)",
     "CREATE INDEX IF NOT EXISTS idx_items_status ON items(status)",
+    "CREATE INDEX IF NOT EXISTS idx_threads_status ON threads(status)",
+    "CREATE INDEX IF NOT EXISTS idx_moves_thread_state ON moves(thread_id, state)",
 )
 
 
@@ -146,8 +210,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
                         conn.execute(backfill)
             for target, statements in sorted(_DATA_UPGRADES.items()):
                 if version < target:
-                    for sql in statements:
-                        conn.execute(sql)
+                    for step in statements:
+                        step(conn) if callable(step) else conn.execute(step)
             for ddl in _INDEXES:
                 conn.execute(ddl)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

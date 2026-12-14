@@ -79,8 +79,9 @@ def push_back_window(conn: sqlite3.Connection, now_dt: datetime) -> None:
 
 def prune(conn: sqlite3.Connection, now: float) -> None:
     """Drop old rows: unlabeled tick events and scans after 30 days, queued
-    sessions after 14, closed items and nudge counters after 90, send
-    windows after 7. Events with a user verdict are kept as eval data."""
+    sessions after 14, closed threads (with their moves and sessions) and
+    nudge counters after 90, send windows after 7. Events with a user
+    verdict are kept as eval data."""
     day = 86400
     conn.execute(
         "DELETE FROM tick_events WHERE ts < ? AND NOT EXISTS ("
@@ -89,8 +90,10 @@ def prune(conn: sqlite3.Connection, now: float) -> None:
     )
     conn.execute("DELETE FROM scans WHERE scanned_at < ?", (now - 30 * day,))
     conn.execute("DELETE FROM dirty WHERE ended_at < ?", (now - 14 * day,))
-    conn.execute("DELETE FROM items WHERE status IN ('done','cancelled') AND created_at < ?",
-                 (now - 90 * day,))
+    closed = "SELECT id FROM threads WHERE status='closed' AND updated_at < ?"
+    conn.execute(f"DELETE FROM moves WHERE thread_id IN ({closed})", (now - 90 * day,))
+    conn.execute(f"DELETE FROM thread_sessions WHERE thread_id IN ({closed})", (now - 90 * day,))
+    conn.execute("DELETE FROM threads WHERE status='closed' AND updated_at < ?", (now - 90 * day,))
     conn.execute("DELETE FROM nudges WHERE substr(day, 1, 10) < ?",
                  (time.strftime("%Y-%m-%d", time.gmtime(now - 90 * day)),))
     conn.execute("DELETE FROM jitter_targets WHERE day < ?",

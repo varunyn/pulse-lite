@@ -1,9 +1,9 @@
-"""Serendipity signal sources: Mnemosyne memories, past chats, the Vault, and
+"""Supporting context for the decision gate: memories from the profile's
+memory store (Hermes native memory, Hindsight or Mnemosyne), the Vault, and
 an optional deployment-local source.
 
-Every source returns dicts carrying a stable `signal_key`. A signal used in
-a sent nudge is recorded in `signals_seen` and skipped for
-`SIGNAL_COOLDOWN_DAYS`.
+Signals never become messages on their own. They reach the gate beside the
+due moves, so a move can be sent with a concrete, timely connection.
 
 Deployment-local signals
     A deployment may drop a `local_signals.py` next to the plugin's
@@ -23,35 +23,173 @@ import re
 import sqlite3
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import clock, hermes_state, paths
+from . import clock, paths
 
 logger = logging.getLogger(__name__)
-
-SIGNAL_COOLDOWN_DAYS = 21
 
 Ranked = Tuple[Tuple[float, str], Dict[str, Any]]  # ((importance, sort_ts), signal)
 
 
-# ── cooldown ──────────────────────────────────────────────────────────────────
+# ── memory store ──────────────────────────────────────────────────────────────
 
-def seen_keys(conn: sqlite3.Connection, now: float) -> set[str]:
-    rows = conn.execute(
-        "SELECT signal_key FROM signals_seen WHERE seen_at >= ?",
-        (now - SIGNAL_COOLDOWN_DAYS * 86400,),
-    ).fetchall()
-    return {str(r[0]) for r in rows}
+# `memory_source` choices. `auto` reads the store the profile's own
+# `memory.provider` writes to; any other provider (or none) leaves Hermes'
+# native MEMORY.md/USER.md as the profile's memory. Hermes keeps the native
+# files next to an external provider, so an external store is read together
+# with them.
+MEMORY_SOURCES = ("auto", "native", "hindsight", "mnemosyne", "none")
 
 
-def mark_seen(conn: sqlite3.Connection, signal_key: str) -> None:
-    if signal_key:
-        conn.execute(
-            "INSERT OR REPLACE INTO signals_seen(signal_key, seen_at) VALUES(?, ?)",
-            (signal_key, time.time()),
-        )
+def memory_backend(hermes_home: Path, source: str = "auto") -> str:
+    """The store `source` names, resolving `auto` from the profile config."""
+    if source != "auto":
+        return source
+    provider = str(paths.section(paths.read_config(hermes_home), "memory").get("provider") or "")
+    provider = provider.strip().lower()
+    return provider if provider in ("hindsight", "mnemosyne") else "native"
+
+
+def gather_memories(hermes_home: Path, *, source: str = "auto",
+                    limit: int = 6) -> List[Dict[str, Any]]:
+    """Up to *limit* dormant memories, best first: from the native files, and
+    with an external store (Hindsight, Mnemosyne) half of them from the
+    native files and the rest from that store. Each carries `signal_key`,
+    `source`, `date` (may be empty) and `text`."""
+    backend = memory_backend(hermes_home, source)
+    if limit <= 0 or backend == "none":
+        return []
+    if backend == "native":
+        return gather_native_memories(hermes_home, limit=limit)
+    external = {"hindsight": gather_hindsight_memories,
+                "mnemosyne": gather_mnemosyne_memories}[backend]
+    native = gather_native_memories(hermes_home, limit=limit // 2)
+    return native + external(hermes_home, limit=limit - len(native))
+
+
+def _usable_memory(content: str, session_id: Any = None) -> bool:
+    return (len(content) >= 25 and "[SILENT]" not in content
+            and not _from_automation(session_id, content))
+
+
+# ── native (MEMORY.md / USER.md) ──────────────────────────────────────────────
+
+NATIVE_ENTRY_DELIMITER = "\n§\n"  # Hermes tools/memory_tool_store.ENTRY_DELIMITER
+_NATIVE_FILES = ("USER.md", "MEMORY.md")  # facts about the user first
+
+
+def gather_native_memories(hermes_home: Path, *, limit: int = 12) -> List[Dict[str, Any]]:
+    """Entries of the profile's built-in memory files, USER.md first. They
+    carry no dates, so file order is the ranking."""
+    found: List[Dict[str, Any]] = []
+    seen: set = set()
+    for name in _NATIVE_FILES:
+        try:
+            raw = (hermes_home / "memories" / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for entry in raw.split(NATIVE_ENTRY_DELIMITER):
+            content = re.sub(r"\s+", " ", entry).strip()
+            key = _stable_key(content)
+            if key in seen or not _usable_memory(content):
+                continue
+            seen.add(key)
+            found.append({"signal_key": f"native:{key}", "source": "native",
+                          "date": "", "text": content[:320]})
+            if len(found) >= limit:
+                return found
+    return found
+
+
+# ── Hindsight ─────────────────────────────────────────────────────────────────
+
+HINDSIGHT_PAGE_SIZE = 200
+HINDSIGHT_CLOUD_URL = "https://api.hindsight.vectorize.io"
+HINDSIGHT_LOCAL_URL = "http://localhost:8888"
+# Observations (Hindsight's consolidated, deduplicated beliefs) first, then
+# raw facts about the world and the user to fill the remaining slots;
+# `experience` facts are the agent's own actions, never a user signal.
+_HINDSIGHT_FACT_TYPES = ("observation", "world")
+_HINDSIGHT_EMBEDDED_MODES = ("local", "local_embedded")  # "local" is the plugin's legacy name
+# Settings that route a chat to a bank other than the static one.
+_HINDSIGHT_ROUTED_BANKS = ("bank_id_template", "chats", "recall_additional_banks",
+                           "recallAdditionalBanks")
+
+def hindsight_connection(hermes_home: Path) -> Optional[Tuple[str, str, str]]:
+    """(api_url, bank_id, api_key) of the profile's static Hindsight bank,
+    resolved as the Hindsight plugin does: `<home>/hindsight/config.json`,
+    then `HINDSIGHT_*` from the profile `.env` and the environment.
+
+    None whenever the plugin's own resolution could pick another bank or
+    address than this one: embedded modes (only the plugin knows the
+    daemon), a bank template, per-chat banks or extra recall banks."""
+    try:
+        cfg = json.loads((hermes_home / "hindsight" / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    env = paths.dotenv(hermes_home / ".env")
+
+    def setting(name: str) -> str:
+        return str(env.get(name) or os.environ.get(name) or "").strip()
+
+    mode = str(cfg.get("mode") or setting("HINDSIGHT_MODE") or "cloud").strip()
+    if mode in _HINDSIGHT_EMBEDDED_MODES or any(cfg.get(k) for k in _HINDSIGHT_ROUTED_BANKS):
+        return None
+    banks = paths.section(cfg, "banks", "hermes")
+    url = str(cfg.get("api_url") or setting("HINDSIGHT_API_URL")
+              or (HINDSIGHT_LOCAL_URL if mode == "local_external" else HINDSIGHT_CLOUD_URL))
+    bank = setting("HINDSIGHT_BANK_ID") or str(cfg.get("bank_id") or banks.get("bankId") or "hermes")
+    key = str(cfg.get("apiKey") or cfg.get("api_key") or setting("HINDSIGHT_API_KEY"))
+    return url.rstrip("/"), bank, key
+
+
+def _hindsight_page(url: str, bank: str, key: str, fact_type: str,
+                    cutoff: str) -> List[Dict[str, Any]]:
+    """The newest valid memories of one fact type last mentioned before *cutoff*."""
+    query = urllib.parse.urlencode({
+        "type": fact_type, "limit": HINDSIGHT_PAGE_SIZE, "state": "valid",
+        "time_field": "mentioned_at", "end_date": cutoff,
+    })
+    req = urllib.request.Request(
+        f"{url}/v1/default/banks/{urllib.parse.quote(bank, safe='')}/memories/list?{query}",
+        headers={"Authorization": f"Bearer {key}"} if key else {}, method="GET")
+    with urllib.request.urlopen(req, timeout=3.0) as resp:
+        payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    items = payload.get("items") if isinstance(payload, dict) else None
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def gather_hindsight_memories(hermes_home: Path, *, limit: int = 12,
+                              min_age_days: float = 3.0) -> List[Dict[str, Any]]:
+    """The newest valid observations, then facts, last mentioned at least
+    *min_age_days* ago. A bank belongs to one profile, so no origin filter."""
+    connection = hindsight_connection(hermes_home)
+    if connection is None:
+        return []
+    cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - min_age_days * 86400))
+    found: List[Dict[str, Any]] = []
+    for fact_type in _HINDSIGHT_FACT_TYPES:
+        try:
+            page = _hindsight_page(*connection, fact_type, cutoff)
+        except Exception:  # noqa: BLE001 - an unreachable store only drops supporting context
+            logger.debug("pulse-lite: Hindsight memories unavailable", exc_info=True)
+            return found
+        for item in page:
+            content = str(item.get("text") or "").strip()
+            metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            if not item.get("id") or not _usable_memory(content, metadata.get("session_id")):
+                continue
+            found.append({"signal_key": f"hindsight:{item['id']}", "source": "hindsight",
+                          "date": str(item.get("mentioned_at") or "")[:10], "text": content[:320]})
+            if len(found) >= limit:
+                return found
+    return found
 
 
 # ── Mnemosyne ─────────────────────────────────────────────────────────────────
@@ -88,6 +226,16 @@ def _memory_in_profile(session_id: Any, scope: Any, profile: str) -> bool:
             or memory_origin_profile(session_id) in (None, profile))
 
 
+def _from_automation(session_id: Any, content: str) -> bool:
+    """A memory written from a cron run or from pulse-lite's own output.
+    Feeding these back would make pulse-lite quote itself."""
+    sid = str(session_id or "").lower()
+    if re.search(r"(^|[:_])cron([:_]|$)", sid):
+        return True
+    lowered = content.lower()
+    return "[cronjob" in lowered or "pulse-lite" in lowered or "pulselite" in lowered
+
+
 def _stable_key(*parts: Any) -> str:
     """A process-independent digest (Python's hash() is salted per process,
     so it can never key a cooldown that must survive restarts)."""
@@ -110,7 +258,7 @@ def _normalize_memory(item: Dict[str, Any], *, profile: str, cutoff_iso: str,
     if not _memory_in_profile(item.get("session_id"), item.get("scope"), profile):
         return None
     content = str(item.get("content") or "").strip()
-    if len(content) < 25 or "[SILENT]" in content:
+    if not _usable_memory(content, item.get("session_id")):
         return None
     ts = str(item.get("timestamp") or "")
     if ts and ts[:10] > cutoff_iso:
@@ -246,32 +394,6 @@ def gather_mnemosyne_memories(hermes_home: Path, *, limit: int = 12,
             best[signal["signal_key"]] = (sort_key, signal)
     ranked = sorted(best.values(), key=lambda pair: pair[0], reverse=True)
     return [signal for _, signal in ranked[:limit]]
-
-
-# ── past chats ────────────────────────────────────────────────────────────────
-
-def gather_past_session_topics(hermes_home: Path, *, limit: int = 8, min_age_days: float = 5.0,
-                               max_age_days: float = 60.0) -> List[Dict[str, Any]]:
-    """Titles of older non-cron sessions, for dormant-thread recall."""
-    now = time.time()
-    rows = hermes_state.session_titles(
-        hermes_home, oldest=now - max_age_days * 86400,
-        newest=now - min_age_days * 86400, limit=limit * 2,
-    )
-    results: List[Dict[str, Any]] = []
-    for sid, title, started_at, source in rows:
-        clean = str(title or "").strip()
-        if len(clean) < 8:
-            continue
-        results.append({
-            "signal_key": f"session:{sid}",
-            "source": f"past_chat ({source})",
-            "date": clock.day_key(clock.from_ts(float(started_at or 0))),
-            "text": clean[:180],
-        })
-        if len(results) >= limit:
-            break
-    return results
 
 
 # ── Vault ─────────────────────────────────────────────────────────────────────

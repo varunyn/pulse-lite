@@ -7,6 +7,104 @@ and versions follow `plugin.yaml`. `v0.1.0` and `v0.2.0` are git tags; the
 intermediate `0.2.1`–`0.3.3` versions were deployment milestones of the same
 codebase and are listed here so the history stays in one place.
 
+## [0.5.0] - Unreleased
+
+Pulse-lite now tracks the user's ongoing situations instead of extracted
+follow-up items. The design and rollout are in `docs/design/threads.md`.
+
+### Changed
+
+- **Memory source is selectable.** A new `memory_source` setting (`auto`,
+  `native`, `hindsight`, `mnemosyne`, `none`) picks the store the gate reads
+  supporting memories from; `auto` follows the profile's `memory.provider`.
+  Hindsight is read from the profile's static bank (observations first,
+  then `world` facts, never the agent's own `experience` facts) and Hermes native
+  memory from `USER.md`/`MEMORY.md`. Mnemosyne reading is unchanged.
+  `pulse-lite status --json` reports the resolved `memory_backend`.
+- **Deleted chats are forgotten.** An `on_session_delete` hook (reason
+  `delete`) drops the chat's queue row, scan watermark and evidence, and any
+  thread that came only from it, with its moves and votes. Archived, pruned
+  and compacted sessions keep their threads.
+- **Threads and moves replace items.** The planner (`core/planner.py`,
+  replacing `extraction`) keeps one thread per ongoing situation in the
+  user's life: what is going on, what is known and still unknown, a horizon,
+  and up to three moves (`ask`, `offer`, `check_in`, `remind`), each
+  with a brief, a reason and a time window. Nothing is topic-specific; the
+  model decides what each situation needs. Every scan change must quote the
+  chat line it rests on, and an update names an existing thread instead of
+  creating a near-duplicate.
+- **Time-based re-planning.** Each thread carries a model-chosen `review_at`;
+  a tick re-plans overdue threads in one batched call with their move
+  history, so threads ripen, rest (`dormant`) or close as time passes.
+  Sending a move brings the thread's review forward.
+- **The gate decides over due moves.** One candidate per thread, at most one
+  message per thread per day (a reminder due today is exempt), and Mnemosyne, Vault
+  and local signals as supporting context only, never as candidates.
+- **Commands.** `/pulselite threads`, `done|stop|snooze|liked|meh <thread>`;
+  the CLI gains `threads`, `replan` and `stop` and drops `items`.
+- **Dashboard.** A Threads tab (situation, unknowns, planned moves and why,
+  sent moves) replaces Tracked items; actions operate on thread ids.
+- **Modules.** `items` splits into `scan_queue` (dirty queue) and `host`
+  (home chat); `threads` owns threads and moves; `topics` is removed with its
+  token-matching heuristics.
+
+### Fixed
+
+- **Push fallback no longer borrows another chat's session.** A scheduled
+  tick has no session context of its own, so Hermes' session lookups fell
+  back to the process-wide `HERMES_SESSION_ID` left by the last agent start,
+  and the push adapter filed the notification under that unrelated session
+  instead of as a standalone delivery; such pushes could be accepted
+  without reaching the phone. `host.push` now sends outside any session
+  (`host._sessionless`), also when called inside an agent turn, and keeps
+  the profile: it uses Hermes' own `mask_session_context()` (1.0.4+) and on
+  older hosts binds every session variable but the profile empty.
+- **Self-echo.** Mnemosyne memories written by cron runs or containing
+  pulse-lite output are dropped before they reach the gate, so pulse-lite no
+  longer quotes its own earlier messages back.
+- **False progress claims.** Hermes' own "I will do X" lines are no longer
+  sendable items, and the gate and writer must not claim work that was not
+  done.
+- **JEV held back strong moves.** The JEV path no longer requires a
+  supporting signal for ratings of 8 or more; a move carries its own reason,
+  and a signal is passed to the writer only when JEV is confident it applies.
+
+### Migration
+
+- Schema v4 converts open and delivered non-promise items into threads with
+  no moves and an immediate review, so the first tick plans them. Hermes'
+  promises are not carried over. `items` stays read-only for one release;
+  `signals_seen` is dropped.
+
+- **Every move can be sent.** Moves are written from their thread alone, so
+  a need for fresh outside information (news, prices, weather) is planned as
+  an `offer` to look it up. The earlier `inform` kind, which was planned but
+  never sent, is gone: schema v5 supersedes planned `inform` moves, re-plans
+  their threads on the next tick, and drops `moves.needs_tools`.
+
+- **The planner owns the pace.** A thread is messaged at most once a day
+  instead of resting 72 hours after every message, and the planner keeps a
+  light next touch (a simple check-in) planned for active threads, more often
+  as a horizon nears. On a trip two days out the 72-hour rule had silenced
+  both trip threads until the day of departure.
+- **Requires Hermes 1.0.4** (`requires_hermes`). Transcripts are read
+  in-process through Hermes' storage interface instead of a
+  `hermes sessions export` subprocess; cron sessions are recognised from the
+  `on_session_end` payload; push status is the push plugin's own answer
+  (`gateway.platform_registry`) instead of a copy of its configuration
+  lookup; pushes use Hermes' `mask_session_context`. `on_session_delete` is
+  declared in `provides_hooks` (`hermes plugins validate` failed without it).
+- **Native memory with an external store.** With Hindsight or Mnemosyne, up
+  to half of the gate's memories come from `USER.md`/`MEMORY.md`, which
+  Hermes keeps beside the external store. Hindsight is not read when its
+  plugin could pick another bank (`local` modes, bank templates, per-chat or
+  extra recall banks).
+
+### Not yet
+
+- Tool moves (an `inform` kind that runs a tool-using home-chat turn) are
+  deferred; see `docs/design/threads.md`.
+
 ## [0.4.0] - Unreleased
 
 ### Added
