@@ -3,14 +3,18 @@
 All notable changes to `hermes-pulse-lite` are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and versions follow `plugin.yaml`. `v0.1.0` and `v0.2.0` are git tags; the
-intermediate `0.2.1`–`0.3.3` versions were deployment milestones of the same
-codebase and are listed here so the history stays in one place.
+and versions follow `plugin.yaml`. `v0.1.0`, `v0.2.0`, `v0.4.0` and every release
+from `v0.5.1` on are git tags; the intermediate `0.2.1`–`0.3.3` versions and
+`0.5.0` were deployment milestones of the same codebase and are listed here so the history stays in one place. Releases
+are published automatically from this file (see README, "Releasing").
 
-## [0.5.1] - Unreleased
+## [0.5.1] - 2026-12-14
 
 Pulse-lite now learns from how the user answers, and the gate must say why a
 message cannot wait.
+
+This is the first release of the thread planner: it also ships everything in
+`0.5.0` in `CHANGELOG.md`, which was never released on its own.
 
 ### Added
 
@@ -43,7 +47,7 @@ message cannot wait.
   gains `why_now`. Moves already delivered into the home chat are linked to
   it, so replies to them are judged too.
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-14
 
 Pulse-lite now tracks the user's ongoing situations instead of extracted
 follow-up items. The design and rollout are in `docs/design/threads.md`.
@@ -141,7 +145,7 @@ follow-up items. The design and rollout are in `docs/design/threads.md`.
 - Tool moves (an `inform` kind that runs a tool-using home-chat turn) are
   deferred; see `docs/design/threads.md`.
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-09
 
 ### Added
 
