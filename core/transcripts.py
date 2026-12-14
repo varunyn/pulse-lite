@@ -10,17 +10,13 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import subprocess
 import time
-from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from . import clock, paths, store
 
 logger = logging.getLogger(__name__)
 
-EXPORT_TIMEOUT = 30
 MESSAGE_CHARS = 2000
 
 # Transcripts injected before plain-text injection (v0.3.3) start with this
@@ -34,23 +30,6 @@ Identity = Tuple[str, str, Any]  # (kind, session_id, value), kind in row/pmid/u
 
 
 # ── export ────────────────────────────────────────────────────────────────────
-
-def _hermes_bin() -> List[str]:
-    override = os.environ.get("HERMES_CLI")
-    if override and Path(override).exists():
-        return [override]
-    hermes_home = paths.home()
-    roots = [hermes_home]
-    if hermes_home.parent.name == "profiles":
-        roots.append(hermes_home.parent.parent)
-    for root in roots:
-        direct = root / "hermes-agent" / "venv" / "bin" / "hermes"
-        if direct.exists():
-            return [str(direct)]
-        for candidate in sorted(root.glob("hermes-agent/venv*/bin/hermes")):
-            return [str(candidate)]
-    return ["hermes"]
-
 
 def _message_entry(message: Any, row_session_id: str) -> Optional[Dict[str, Any]]:
     if not isinstance(message, dict) or message.get("role") not in ("user", "assistant"):
@@ -77,37 +56,39 @@ def _message_entry(message: Any, row_session_id: str) -> Optional[Dict[str, Any]
     return entry
 
 
-def export_messages(session_id: str) -> Tuple[List[Dict[str, Any]], bool]:
-    """User/assistant messages via `hermes sessions export`; (messages, ok).
+def session_exists(session_id: str) -> Optional[bool]:
+    """Whether Hermes has the session; None when its store is unreadable.
+    A missing session is final: it can never be read."""
+    try:
+        with _reader() as store:
+            return store.sessions.get(session_id) is not None
+    except Exception:  # noqa: BLE001
+        return None
 
-    ok=False means the export failed and the caller keeps the session queued.
+
+def export_messages(session_id: str) -> Tuple[List[Dict[str, Any]], bool]:
+    """The session's user/assistant messages, every stored row in storage
+    order (the rows `hermes sessions export --format jsonl` writes), read
+    in-process through Hermes' read-only storage interface; (messages, ok).
+
+    ok=False means the read failed and the caller keeps the session queued.
     """
     try:
-        done = subprocess.run(
-            _hermes_bin()
-            + ["sessions", "export", "--session-id", str(session_id), "--format", "jsonl", "-"],
-            capture_output=True, text=True, timeout=EXPORT_TIMEOUT,
-            env={**os.environ, "HERMES_HOME": str(paths.home())},
-        )
+        from persistence.conversation.messages import TranscriptRead, TranscriptView  # type: ignore
+
+        with _reader() as store:
+            rows = store.messages.read_transcript(session_id, TranscriptRead(view=TranscriptView.ALL))
     except Exception:  # noqa: BLE001
+        logger.debug("pulse-lite: transcript read failed for %s", session_id, exc_info=True)
         return [], False
-    if getattr(done, "returncode", 1) != 0:
-        return [], False
-    messages: List[Dict[str, Any]] = []
-    for line in (done.stdout or "").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        row_session_id = row.get("id") or row.get("session_id") or session_id
-        for message in row.get("messages") or []:
-            entry = _message_entry(message, row_session_id)
-            if entry is not None:
-                messages.append(entry)
-    return messages, True
+    entries = (_message_entry(row.as_wire_row(), session_id) for row in rows)
+    return [e for e in entries if e is not None], True
+
+
+def _reader() -> Any:
+    from persistence_assembly import open_persistence_reader  # type: ignore
+
+    return open_persistence_reader(paths.home())
 
 
 # ── rendering ─────────────────────────────────────────────────────────────────

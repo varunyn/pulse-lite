@@ -7,7 +7,7 @@ import json
 import sys
 from typing import Any, Callable, Dict, Optional
 
-from . import engine, extraction, host, items, ledger, runtime
+from . import engine, host, ledger, planner, runtime, scan_queue, threads
 
 
 def _clamp_limit(raw: Any, default: int = 3, high: int = 5) -> int:
@@ -58,7 +58,7 @@ def _cmd_home() -> str:
     if not key:
         return ("pulse-lite: couldn't see this chat's session key from here. "
                 "Run /pulselite home from Desktop or CLI with the chat open.")
-    result = items.set_home(key)
+    result = host.set_home(key)
     if result.get("status") != "ok":
         return f"pulse-lite: home not set ({result.get('status')})."
     return ("Pulse-lite home set to this chat. Proactive nudges will arrive here; "
@@ -81,28 +81,49 @@ def _cmd_nudge() -> str:
     return f"Pulse-lite: not delivered ({result.get('status')}: {result.get('detail')})."
 
 
-def _cmd_done(raw_id: str) -> str:
-    item_id = _parse_id(raw_id)
-    if item_id is None:
-        return "pulse-lite: give an item id, e.g. /pulselite done 3 (see `hermes pulse-lite items`)."
-    if items.close_item(item_id).get("status") == "ok":
-        return f"Pulse-lite: item {item_id} closed — it won't be nudged again."
-    return f"Pulse-lite: item {item_id} not found (already closed?)."
+_THREAD_HINT = "see /pulselite threads"
+
+
+def _cmd_threads() -> str:
+    found = threads.listing("active", limit=15)
+    if not found:
+        return "Pulse-lite: no active threads yet."
+    lines = []
+    for t in found:
+        nxt = t["planned"][0] if t["planned"] else None
+        upcoming = f" — next: {nxt['kind']} from {nxt['not_before']}" if nxt else ""
+        lines.append(f"#{t['id']} {t['situation'][:120]}{upcoming}")
+    return "Pulse-lite threads:\n" + "\n".join(lines)
+
+
+def _thread_action(raw_id: str, usage: str, run: Callable[[int], Dict[str, Any]],
+                   done: Callable[[int, Dict[str, Any]], str]) -> str:
+    thread_id = _parse_id(raw_id)
+    if thread_id is None:
+        return f"pulse-lite: give a thread id, e.g. {usage} ({_THREAD_HINT})."
+    result = run(thread_id)
+    if result.get("status") == "ok":
+        return done(thread_id, result)
+    return f"pulse-lite: thread {thread_id} not found or already closed ({_THREAD_HINT})."
+
+
+def _cmd_close(raw_id: str, *, declined: bool) -> str:
+    return _thread_action(
+        raw_id, "/pulselite stop 3" if declined else "/pulselite done 3",
+        lambda tid: threads.close(tid, declined=declined),
+        lambda tid, _: (f"Pulse-lite: got it, nothing more about thread {tid}." if declined
+                        else f"Pulse-lite: thread {tid} closed as done."))
 
 
 def _cmd_snooze(raw_id: str, raw_days: str) -> str:
-    item_id = _parse_id(raw_id)
-    if item_id is None:
-        return "pulse-lite: give an item id, e.g. /pulselite snooze 3 5"
     days = int(raw_days) if raw_days.isdigit() else 3
-    if items.snooze_item(item_id, days=days).get("status") == "ok":
-        return f"Pulse-lite: item {item_id} snoozed for {days}d."
-    return f"pulse-lite: item {item_id} not found."
+    return _thread_action(raw_id, "/pulselite snooze 3 5", lambda tid: threads.snooze(tid, days),
+                          lambda tid, r: f"Pulse-lite: thread {tid} snoozed for {r['days']}d.")
 
 
-def _cmd_vote(vote: str, topic: str) -> str:
-    items.record_vote(vote, topic=topic)
-    return f"Pulse-lite: noted '{vote}' feedback" + (f" for '{topic}'." if topic else ".")
+def _cmd_vote(vote: str, raw_id: str) -> str:
+    return _thread_action(raw_id, f"/pulselite {vote} 3", lambda tid: threads.vote(tid, vote),
+                          lambda tid, _: f"Pulse-lite: noted '{vote}' for thread {tid}.")
 
 
 def _cmd_status() -> str:
@@ -112,12 +133,15 @@ def _cmd_status() -> str:
     if not info.get("injection_allowed"):
         warnings.append("gateway injection NOT allowed for this profile "
                         "(set plugins.entries.pulse-lite.allow_gateway_injection: true)")
-    if not info.get("push_configured"):
-        warnings.append("mobile push NOT configured for this profile "
-                        "(HERMES_MOBILE_PUSH_RELAY_URL / HERMES_MOBILE_PUSH_INSTALL_KEY in .env)")
+    if info.get("push_configured") is False:
+        warnings.append("mobile push NOT configured for this profile (pair the Hermes app)")
     suffix = f"\nPulse-lite warning: {'; '.join(warnings)}." if warnings else ""
-    return (f"Pulse-lite (read-only): {info['dirty']} sessions waiting, "
-            f"{info['open_items']} open items, {info['scans']} scanned, home {home}.{suffix}")
+    responses = info.get("responses_7d") or {}
+    judged = responses.get("engaged", 0) + responses.get("ignored", 0)
+    replies = f" You replied to {responses['engaged']} of {judged} this week." if judged else ""
+    return (f"Pulse-lite: {info['dirty']} sessions waiting, {info['scans']} scanned, "
+            f"{info['active_threads']} active threads ({info['planned_moves']} planned moves), "
+            f"home {home}.{replies}{suffix}")
 
 
 def slash(raw_args: str = "") -> str:
@@ -129,12 +153,14 @@ def slash(raw_args: str = "") -> str:
         return _guarded(_cmd_digest)
     if command in ("nudge-now", "nudge"):
         return _guarded(_cmd_nudge)
-    if command == "done" and rest:
-        return _guarded(lambda: _cmd_done(rest[0]))
+    if command == "threads":
+        return _guarded(_cmd_threads)
+    if command in ("done", "stop") and rest:
+        return _guarded(lambda: _cmd_close(rest[0], declined=command == "stop"))
     if command == "snooze" and rest:
         return _guarded(lambda: _cmd_snooze(rest[0], rest[1] if len(rest) > 1 else ""))
-    if command in items.VOTES:
-        return _guarded(lambda: _cmd_vote(command, " ".join(rest).strip()))
+    if command in threads.VOTES and rest:
+        return _guarded(lambda: _cmd_vote(command, rest[0]))
     return _guarded(_cmd_status)
 
 
@@ -142,19 +168,21 @@ def slash(raw_args: str = "") -> str:
 
 def setup_cli(subparser) -> None:
     subs = subparser.add_subparsers(dest="pulselite_command")
-    subs.add_parser("status", help="Dirty sessions, open items, scan count, delivery diagnostics")
-    scan_p = subs.add_parser("scan", help="Scan one ended session (one cheap LLM call)")
+    subs.add_parser("status", help="Queue, scans, threads, delivery diagnostics")
+    scan_p = subs.add_parser("scan", help="Plan from one ended session (one cheap LLM call)")
     scan_p.add_argument("session_id", nargs="?", default="")
-    items_p = subs.add_parser("items", help="List recent extracted items")
-    items_p.add_argument("--limit", type=int, default=20)
-    items_p.add_argument("--status", default="open", choices=["all", *items.ITEM_STATUSES],
-                         help="Which items to show (default: open)")
+    subs.add_parser("replan", help="Re-plan threads past their review time now (one cheap LLM call)")
+    threads_p = subs.add_parser("threads", help="List threads with planned and sent moves")
+    threads_p.add_argument("--limit", type=int, default=30)
+    threads_p.add_argument("--status", default="open", choices=["open", "all", *threads.STATUSES],
+                           help="Which threads to show (default: open = active + dormant)")
     home_p = subs.add_parser("home", help="Set the home chat (run from an open chat; stores its session key)")
     home_p.add_argument("session_key", nargs="?", default="")
     subs.add_parser("digest", help="Compose the nudge text through the decision gate (sends nothing)")
     subs.add_parser("nudge-now", help="Compose and inject into the home chat now (needs a live gateway)")
-    done_p = subs.add_parser("done", help="Close an item so it is never nudged")
-    done_p.add_argument("item_id", type=int)
+    for name, help_text in (("done", "Close a thread as finished"),
+                            ("stop", "Close a thread: no more messages about it")):
+        subs.add_parser(name, help=help_text).add_argument("thread_id", type=int)
     tick_p = subs.add_parser(
         "tick", help="Scheduled pass. Default: dry run (never sends, never counts). --emit: real "
                      "pass for script-only cron jobs (prints only the fallback digest; empty output = silent)")
@@ -174,11 +202,11 @@ def _cli_scan(args) -> Any:
     session_id = (getattr(args, "session_id", "") or "").strip()
     expected_ended_at = None
     if not session_id:
-        waiting = items.dirty_list(limit=1)
+        waiting = scan_queue.dirty_list(limit=1)
         if not waiting:
             return {"status": "nothing_dirty"}
         session_id, expected_ended_at = waiting[0]["session_id"], waiting[0]["ended_at"]
-    return extraction.scan_session(session_id, transcript_chars=runtime.settings().transcript_chars,
+    return planner.scan_session(session_id, transcript_chars=runtime.settings().transcript_chars,
                                    expected_ended_at=expected_ended_at)
 
 
@@ -186,7 +214,7 @@ def _cli_home(args) -> Any:
     session_key = (getattr(args, "session_key", "") or "").strip() or runtime.calling_session_key()
     if not session_key:
         return {"status": "no_key", "hint": "run from an open chat, or pass the session key explicitly"}
-    return items.set_home(session_key)
+    return host.set_home(session_key)
 
 
 def _cli_tick(args) -> Optional[Any]:
@@ -213,12 +241,14 @@ def _cli_tick(args) -> Optional[Any]:
 _CLI: Dict[str, Callable[[Any], Any]] = {
     "status": lambda args: runtime.status(),
     "scan": _cli_scan,
-    "items": lambda args: {"items": items.recent_items(
-        limit=int(getattr(args, "limit", 20) or 20), status=str(getattr(args, "status", "open") or "open"))},
+    "replan": lambda args: planner.replan_due() or {"status": "nothing_due"},
+    "threads": lambda args: {"threads": threads.listing(
+        str(getattr(args, "status", "open") or "open"), limit=int(getattr(args, "limit", 30) or 30))},
     "home": _cli_home,
     "digest": lambda args: engine.compose(runtime.settings()),
     "nudge-now": lambda args: engine.nudge(runtime.settings(), inject=runtime.injector()),
-    "done": lambda args: items.close_item(int(getattr(args, "item_id", 0))),
+    "done": lambda args: threads.close(int(getattr(args, "thread_id", 0))),
+    "stop": lambda args: threads.close(int(getattr(args, "thread_id", 0)), declined=True),
     "tick": _cli_tick,
     "funnel": lambda args: ledger.funnel(hours=int(getattr(args, "hours", 24) or 24)),
     "feedback": lambda args: {"feedback": ledger.feedback_list(limit=int(getattr(args, "limit", 50) or 50))},

@@ -1,10 +1,15 @@
-"""Read-only queries against Hermes' own session store (`<home>/state.db`)."""
+"""Read-only queries against Hermes' own session store (`<home>/state.db`).
+
+Only the home-chat queries live here (verifying an injection, finding the
+user's reply to one): they need every session of a gateway `session_key`,
+which Hermes' public storage interface does not offer (`transcripts` reads
+sessions through that interface)."""
 from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 from . import paths, transcripts
 
@@ -17,29 +22,6 @@ def read_only(db: Optional[Path] = None, *, timeout: float = 5) -> Iterator[sqli
         yield conn
     finally:
         conn.close()
-
-
-def session_source(session_id: str) -> str:
-    """The session's source (cli, cron, telegram, ...), '' when unreadable."""
-    try:
-        with read_only() as db:
-            row = db.execute("SELECT source FROM sessions WHERE id=?", (session_id,)).fetchone()
-    except Exception:  # noqa: BLE001 - fail open: an unreadable store still scans
-        return ""
-    return str(row[0] or "") if row else ""
-
-
-def session_exists(session_id: str) -> Optional[bool]:
-    """Whether Hermes has a row for the session; None when the store is unreadable.
-
-    A missing row is final: `hermes sessions export` reads the same store, so
-    a session Hermes never persisted can never be exported.
-    """
-    try:
-        with read_only() as db:
-            return db.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone() is not None
-    except Exception:  # noqa: BLE001
-        return None
 
 
 def message_baseline(session_key: str) -> Optional[int]:
@@ -113,21 +95,35 @@ def find_injected_row(
     return None, True
 
 
-def session_titles(
-    hermes_home: Path, *, oldest: float, newest: float, limit: int,
-) -> List[Tuple[Any, str, float, str]]:
-    """(id, title, started_at, source) of titled non-cron sessions, newest first."""
-    state_db = hermes_home / "state.db"
-    if not state_db.exists():
-        return []
+def first_reply(session_key: str, *, after: float, until: float) -> Tuple[Optional[float], bool]:
+    """When the user first typed into *session_key*'s sessions in (after,
+    until], and whether the store was readable.
+
+    Only genuine user turns count. Rows Hermes marks with a `display_kind`
+    (plugin notifications such as pulse-lite's own nudge, finished processes
+    or delegations, model switches) are system-authored, except `steer`, which
+    the user typed mid-turn; so are rows carrying a gateway admission
+    identity (a JSON-list `platform_message_id`). A store without message
+    timestamps cannot answer and reports unreadable.
+    """
+    if not session_key:
+        return None, False
     try:
-        with read_only(state_db, timeout=3) as db:
-            return db.execute(
-                "SELECT id, title, started_at, source FROM sessions"
-                " WHERE source != 'cron' AND title IS NOT NULL AND title != ''"
-                " AND started_at BETWEEN ? AND ?"
-                " ORDER BY started_at DESC LIMIT ?",
-                (oldest, newest, limit),
-            ).fetchall()
+        with read_only() as db:
+            cols = {r[1] for r in db.execute("PRAGMA table_info(messages)").fetchall()}
+            if "timestamp" not in cols:
+                return None, False
+            genuine = ""
+            if "display_kind" in cols:
+                genuine += " AND (m.display_kind IS NULL OR m.display_kind = 'steer')"
+            if "platform_message_id" in cols:
+                genuine += " AND (m.platform_message_id IS NULL OR m.platform_message_id NOT LIKE '[%')"
+            row = db.execute(
+                "SELECT MIN(m.timestamp) FROM messages m JOIN sessions s ON s.id = m.session_id"
+                " WHERE s.session_key = ? AND m.role = 'user'"
+                " AND m.timestamp > ? AND m.timestamp <= ?" + genuine,
+                (session_key, after, until),
+            ).fetchone()
     except Exception:  # noqa: BLE001
-        return []
+        return None, False
+    return (float(row[0]) if row and row[0] is not None else None), True

@@ -3,10 +3,11 @@
 
 Serves a small page (stdlib only) aggregating every profile's pulse-lite
 database: tick outcomes, silence reasons, gate scores, delivery caps, the
-send window, scans, and open items. Items can be acted on from the page
-(Done / Snooze / Meh / Liked) and ticks labelled with verdicts. Actions run
-the *deployed* plugin's own functions for that profile, so status
-transitions and feedback rows stay single-owned by the plugin.
+send window, scans, and open threads with their planned moves. Threads can
+be acted on from the page (Done / Stop / Snooze / Meh / Liked) and ticks
+labelled with verdicts. Actions run the *deployed* plugin's own functions for
+that profile, so status transitions and feedback rows stay single-owned by
+the plugin.
 
 Usage:
     python3 dashboard.py [--host 127.0.0.1] [--port 8799] [--home DIR]
@@ -38,7 +39,8 @@ ROOT = Path(__file__).resolve().parent
 PAGE_PATH = ROOT / "web" / "dashboard.html"
 EVENTS_WINDOWS = (24, 24 * 7, 24 * 30)
 RECENT_EVENTS = 120
-OPEN_ITEMS = 100
+OPEN_THREADS = 100
+SENT_MOVES = 5
 MAX_BODY = 16384
 
 
@@ -50,7 +52,7 @@ _PLUGIN_LOCK = threading.Lock()
 
 def load_plugin(plugin_dir: Path) -> ModuleType:
     """Import a pulse-lite plugin copy as its own package (cached per path),
-    with `core.items` and `core.ledger` loaded."""
+    with `core.threads` and `core.ledger` loaded."""
     init_py = plugin_dir / "__init__.py"
     if not init_py.is_file():
         raise FileNotFoundError(f"plugin package not found at {plugin_dir}")
@@ -67,7 +69,7 @@ def load_plugin(plugin_dir: Path) -> ModuleType:
         package = importlib.util.module_from_spec(spec)
         sys.modules[name] = package
         spec.loader.exec_module(package)
-        for module in ("core.items", "core.ledger"):
+        for module in ("core.threads", "core.ledger"):
             importlib.import_module(f"{name}.{module}")
         _PLUGIN_CACHE[key] = package
         return package
@@ -82,9 +84,9 @@ def profile_plugin(db_path: Path) -> ModuleType:
 # eligibility, aggregation, settings parsing, day keys, caps) from this repo's
 # own copy.
 _CORE = load_plugin(ROOT).__name__ + ".core."
-ledger, config, clock, pacing, paths = (
+ledger, config, clock, pacing, paths, threads = (
     importlib.import_module(_CORE + module)
-    for module in ("ledger", "config", "clock", "pacing", "paths"))
+    for module in ("ledger", "config", "clock", "pacing", "paths", "threads"))
 
 
 # ── read model ────────────────────────────────────────────────────────────────
@@ -135,12 +137,6 @@ class _Reader:
         return row[0] if row else None
 
 
-def _latest_vote(*entries: Optional[dict]) -> Optional[dict]:
-    """The newest of several feedback entries (item- and topic-level)."""
-    present = [e for e in entries if e]
-    return {"vote": max(present, key=lambda e: e["seq"])["vote"]} if present else None
-
-
 def _queue_and_scans(db: _Reader, out: dict) -> None:
     if db.has("dirty"):
         out["dirty_count"] = db.scalar("SELECT COUNT(*) FROM dirty")
@@ -152,11 +148,12 @@ def _queue_and_scans(db: _Reader, out: dict) -> None:
             {"session_id": sid, "ended_at": ended, "attempts": tries, "retry_at": retry or None}
             for sid, ended, tries, retry in db.rows(
                 f"SELECT session_id, ended_at, {attempts}, {retry_at} FROM dirty"
-                f" ORDER BY {attempts}, ended_at LIMIT 8")]
+                # (a literal fallback would be read as a column position)
+                f" ORDER BY {'attempts, ' if attempts == 'attempts' else ''}ended_at LIMIT 8")]
     if db.has("scans"):
         out["scans_total"] = db.scalar("SELECT COUNT(*) FROM scans")
         out["scans_recent"] = [
-            {"session_id": sid, "scanned_at": at, "items_found": found}
+            {"session_id": sid, "scanned_at": at, "threads_changed": found}
             for sid, at, found in db.rows(
                 "SELECT session_id, scanned_at, items_found FROM scans ORDER BY scanned_at DESC LIMIT 8")]
     if db.has("home"):
@@ -166,40 +163,71 @@ def _queue_and_scans(db: _Reader, out: dict) -> None:
             out["home_key"] = str(row[0][0] or "")
 
 
-def _items(db: _Reader, out: dict) -> None:
-    if not db.has("items"):
+def _date(ts: Any) -> Optional[str]:
+    return clock.day_key(clock.from_ts(float(ts))) if ts else None
+
+
+def _move_rows(db: _Reader, thread_ids: List[int]) -> Dict[int, Dict[str, List[dict]]]:
+    """Planned moves (by window) and the newest sent ones, per thread."""
+    out: Dict[int, Dict[str, List[dict]]] = {t: {"planned": [], "sent": []} for t in thread_ids}
+    if not thread_ids or not db.has("moves"):
+        return out
+    rows = db.rows(
+        "SELECT id, thread_id, kind, brief, why, not_before, expires, state,"
+        " sent_at, outcome FROM moves WHERE state IN ('planned', 'sent')"
+        f" AND thread_id IN ({','.join('?' * len(thread_ids))})"
+        " ORDER BY CASE state WHEN 'sent' THEN -sent_at ELSE not_before END, id",
+        tuple(thread_ids))
+    for mid, tid, kind, brief, why, nb, exp, state, sent, outcome in rows:
+        moves = out[tid][state]
+        if state == "sent" and len(moves) >= SENT_MOVES:
+            continue
+        move = {"id": mid, "kind": kind, "brief": brief, "why": why,
+                "not_before": _date(nb), "expires": _date(exp)}
+        if state == "sent":
+            move.update(sent=_date(sent), outcome=outcome)
+        moves.append(move)
+    return out
+
+
+def _threads(db: _Reader, out: dict) -> None:
+    """Open threads (active first, then dormant; most recently discussed
+    first) with their moves and latest vote, and the move a tick would
+    consider first right now."""
+    if not db.has("threads"):
         return
-    out["items_by_status"] = dict(db.rows("SELECT status, COUNT(*) FROM items GROUP BY status"))
-    out["items_by_kind"] = dict(db.rows("SELECT kind, COUNT(*) FROM items GROUP BY kind"))
-    topic = db.column("items", "topic", "''")
-    snooze = db.column("items", "snooze_until", "0")
-    out["open_topics"] = [{"topic": t or "(no topic)", "count": n} for t, n in db.rows(
-        f"SELECT {topic}, COUNT(*) c FROM items WHERE status='open' GROUP BY {topic}"
-        " ORDER BY c DESC LIMIT 8")]
-    rows = db.rows(f"SELECT id, kind, text, due, {topic}, created_at, {snooze} FROM items"
-                   " WHERE status='open' ORDER BY id DESC LIMIT ?", (OPEN_ITEMS,))
-    # Latest vote per item and per topic, so the page shows the effect of
-    # Meh/Liked/Snooze (which leave status 'open'). record_vote is
-    # topic-level and snooze_item item-level, so either may be newest.
-    by_item: Dict[int, dict] = {}
-    by_topic: Dict[str, dict] = {}
-    if db.has("feedback"):
-        for seq, (vote, fb_topic, item_id) in enumerate(
-                db.rows("SELECT vote, topic, item_id FROM feedback ORDER BY id")):
-            entry = {"vote": str(vote), "seq": seq}
-            if item_id is not None:
-                by_item[int(item_id)] = entry
-            if fb_topic:
-                by_topic[str(fb_topic).lower()] = entry
+    out["threads_by_status"] = dict(db.rows("SELECT status, COUNT(*) FROM threads GROUP BY status"))
+    if db.has("moves"):
+        out["moves_by_kind"] = dict(db.rows(
+            "SELECT kind, COUNT(*) FROM moves WHERE state='planned' GROUP BY kind"))
+    rows = db.rows(
+        "SELECT id, situation, known, unknown, horizon, review_at, status, snooze_until,"
+        " created_at, touched_at, last_nudged_at FROM threads WHERE status != 'closed'"
+        " ORDER BY status = 'active' DESC, touched_at DESC, id DESC LIMIT ?", (OPEN_THREADS,))
+    moves = _move_rows(db, [r[0] for r in rows])
+    # Latest vote per thread, so the page shows the effect of Meh/Liked/Snooze
+    # (which leave a thread open).
+    votes: Dict[int, dict] = {}
+    if db.has("feedback") and db.column("feedback", "thread_id", "") == "thread_id":
+        for tid, vote in db.rows("SELECT thread_id, vote FROM feedback"
+                                 " WHERE thread_id IS NOT NULL ORDER BY id"):
+            votes[int(tid)] = {"vote": str(vote)}
     now = time.time()
-    out["next_candidate"] = next(({"topic": r[4], "text": r[2]} for r in rows
-                                  if not r[6] or float(r[6]) <= now), None)
-    out["open_items"] = [
-        {"id": iid, "kind": kind, "text": text, "due": due, "topic": t, "created_at": created,
-         "snooze_until": snoozed,
-         "feedback": _latest_vote(by_item.get(iid), by_topic.get(str(t or "").lower()))}
-        for iid, kind, text, due, t, created, snoozed in rows
+    out["threads"] = [
+        {"id": tid, "situation": situation, "known": json.loads(known or "[]"),
+         "unknown": json.loads(unknown or "[]"), "horizon": horizon, "status": status,
+         "review_at": _date(review_at), "snooze_until": snooze if snooze and snooze > now else None,
+         "created_at": created, "touched_at": touched, "last_nudged_at": nudged,
+         **moves[tid], "feedback": votes.get(tid)}
+        for (tid, situation, known, unknown, horizon, review_at, status, snooze,
+             created, touched, nudged) in rows
     ]
+    if db.has("moves"):
+        due = threads.due_moves(db.conn, now, clock.day_start(clock.now()))
+        out["due_moves"] = len(due)
+        out["next_move"] = {key: due[0][key] for key in (
+            "thread_id", "move_id", "kind", "brief", "why", "expires",
+            "situation")} if due else None
 
 
 def _pacing(db: _Reader, out: dict, settings: Any) -> None:
@@ -282,23 +310,20 @@ def _hermes_sessions(profile_home: Path, out: dict, queued_ids: List[str]) -> No
         entry["title"] = titles.get(entry["session_id"])
 
 
-def _event_items(db: _Reader, events: List[dict]) -> Dict[int, dict]:
-    """Items referenced by events, so rows recorded before the message column
-    existed can still show what they were about."""
-    wanted: List[int] = []
-    for event in events:
-        try:
-            wanted += [int(x) for x in json.loads(event["item_ids"] or "[]")]
-        except (ValueError, TypeError):
-            pass
-    wanted = list(dict.fromkeys(wanted))[:500]
-    if not wanted or not db.has("items"):
+def _event_threads(db: _Reader, events: List[dict]) -> Dict[int, dict]:
+    """Threads referenced by events, so each row shows what it was about."""
+    wanted = list(dict.fromkeys(e["thread_id"] for e in events if e["thread_id"] is not None))[:500]
+    if not wanted or not db.has("threads"):
         return {}
-    topic = db.column("items", "topic", "''")
-    return {iid: {"id": iid, "kind": kind, "topic": t, "text": text, "due": due}
-            for iid, kind, t, text, due in db.rows(
-                f"SELECT id, kind, {topic}, text, due FROM items"
+    return {tid: {"id": tid, "situation": situation, "status": status}
+            for tid, situation, status in db.rows(
+                "SELECT id, situation, status FROM threads"
                 f" WHERE id IN ({','.join('?' * len(wanted))})", tuple(wanted))}
+
+
+# Literal stand-ins for event columns that older databases lack.
+_EVENT_FALLBACKS = {"message": "''", "candidate": "''", "thread_id": "NULL",
+                    "move_id": "NULL", "replanned": "0", "why_now": "''"}
 
 
 def _events(db: _Reader, hours: int) -> dict:
@@ -306,8 +331,8 @@ def _events(db: _Reader, hours: int) -> dict:
     summary = ledger.new_summary()
     if db.has("tick_events"):
         since = time.time() - hours * 3600
-        columns = [c if c not in ("message", "candidate") else db.column("tick_events", c, "''")
-                   for c in ledger.EVENT_COLUMNS]
+        columns = [db.column("tick_events", c, _EVENT_FALLBACKS[c]) if c in _EVENT_FALLBACKS
+                   else c for c in ledger.EVENT_COLUMNS]
         events = [dict(zip(ledger.EVENT_COLUMNS, r)) for r in db.rows(
             f"SELECT {', '.join(columns)} FROM tick_events WHERE ts >= ?"
             " ORDER BY ts DESC, id DESC LIMIT 5000", (since,))]
@@ -322,16 +347,11 @@ def _events(db: _Reader, hours: int) -> dict:
                     "SELECT event_id, verdict, note FROM tick_feedback ORDER BY id"):
                 verdicts[int(event_id)] = {"verdict": str(verdict), "note": str(note or "")}
         recent = events[:RECENT_EVENTS]
-        items_by_id = _event_items(db, recent)
-
-        def linked(raw_ids: Any) -> List[dict]:
-            try:
-                return [items_by_id[i] for i in map(int, json.loads(raw_ids or "[]")) if i in items_by_id]
-            except (ValueError, TypeError):
-                return []
-
-        ev["recent"] = [{**ledger.event_view(e), "items": linked(e["item_ids"]),
+        by_thread = _event_threads(db, recent)
+        ev["recent"] = [{**ledger.event_view(e), "thread": by_thread.get(e["thread_id"]),
                          "feedback": verdicts.get(e["id"])} for e in recent]
+        if db.column("moves", "session_key", "") == "session_key":  # schema v6+
+            ev["responses"] = threads.outcome_summary(db.conn, since)
     ev.update({
         "total": summary["total"],
         "by_status": summary["by_status"],
@@ -341,7 +361,8 @@ def _events(db: _Reader, hours: int) -> dict:
         "silence_by_cause": summary["silence_by_cause"],
         "scores_histogram": summary["scores"]["histogram"],
         "candidates_total": summary["candidates_total"],
-        "items_found_total": summary["items_found_total"],
+        "threads_updated_total": summary["threads_updated_total"],
+        "threads_replanned_total": summary["threads_replanned_total"],
         "scanned_total": summary["scanned_total"],
     })
     return ev
@@ -352,8 +373,8 @@ def profile_data(name: str, db_path: Path, hours: int) -> dict:
         "profile": name, "db": str(db_path), "generated_at": time.time(),
         "dirty_count": 0, "dirty_recent": [], "scans_total": 0, "scans_recent": [],
         "home_set": False, "home_set_at": None,
-        "items_by_status": {}, "items_by_kind": {}, "open_topics": [], "open_items": [],
-        "next_candidate": None, "nudges_recent": [], "jitter_today": None, "today": None,
+        "threads_by_status": {}, "moves_by_kind": {}, "threads": [], "due_moves": 0,
+        "next_move": None, "nudges_recent": [], "jitter_today": None, "today": None,
         "home_key": "", "home_chat": None,
         "events": {"window_hours": hours, "total": 0, "recent": []},
     }
@@ -367,7 +388,7 @@ def profile_data(name: str, db_path: Path, hours: int) -> dict:
         _queue_and_scans(db, out)
         if db.has("dirty"):
             queued_ids = [r[0] for r in db.rows("SELECT session_id FROM dirty")]
-        _items(db, out)
+        _threads(db, out)
         _pacing(db, out, settings)
         out["events"] = _events(db, hours)
     except sqlite3.Error as exc:  # a broken or partial db must not kill the page
@@ -390,7 +411,7 @@ def collect(home: Path, hours: int) -> dict:
 
 # ── actions ───────────────────────────────────────────────────────────────────
 
-ACTIONS = ("done", "snooze", "liked", "meh", "tick_feedback")
+ACTIONS = ("done", "stop", "snooze", "liked", "meh", "tick_feedback")
 
 
 class ActionError(ValueError):
@@ -432,8 +453,8 @@ def _parse_id(raw_id: Any, name: str) -> int:
     return value
 
 
-def execute_action(home: Path, profile: str, action: str, *, item_id=None, days=None,
-                   topic=None, event_id=None, verdict=None, note=None) -> dict:
+def execute_action(home: Path, profile: str, action: str, *, thread_id=None, days=None,
+                   event_id=None, verdict=None, note=None) -> dict:
     """Run one dashboard action against a profile through its deployed plugin."""
     if action not in ACTIONS:
         raise ValueError(f"unknown action: {action!r}")
@@ -446,22 +467,20 @@ def execute_action(home: Path, profile: str, action: str, *, item_id=None, days=
         result = _checked(action, core.ledger.record_feedback(event_id, str(verdict or ""),
                                                               note=str(note or "")))
         return {**base, "event_id": event_id, **result}
-    if action in ("liked", "meh"):
-        parsed = _parse_id(item_id, "item_id") if item_id is not None else None
-        return {**base, **_checked(action, core.items.record_vote(
-            action, topic=str(topic or ""), item_id=parsed))}
-    if item_id is None:
-        raise ValueError(f"action {action!r} requires item_id")
-    parsed = _parse_id(item_id, "item_id")
-    if action == "done":
-        result = core.items.close_item(parsed)
-    else:
+    if thread_id is None:
+        raise ValueError(f"action {action!r} requires thread_id")
+    parsed = _parse_id(thread_id, "thread_id")
+    if action in ("done", "stop"):
+        result = core.threads.close(parsed, declined=action == "stop")
+    elif action == "snooze":
         try:
             snooze_days = max(1, min(30, int(days or 3)))
         except (TypeError, ValueError):
             snooze_days = 3
-        result = core.items.snooze_item(parsed, days=snooze_days)
-    return {**base, "item_id": parsed, **_checked(action, result)}
+        result = core.threads.snooze(parsed, days=snooze_days)
+    else:
+        result = core.threads.vote(parsed, action)
+    return {**base, "thread_id": parsed, **_checked(action, result)}
 
 
 # ── HTTP ──────────────────────────────────────────────────────────────────────
@@ -527,8 +546,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("body must be a JSON object")
             result = execute_action(
                 self.home, str(payload.get("profile") or ""), str(payload.get("action") or ""),
-                item_id=payload.get("item_id"), days=payload.get("days"),
-                topic=payload.get("topic"), event_id=payload.get("event_id"),
+                thread_id=payload.get("thread_id"), days=payload.get("days"),
+                event_id=payload.get("event_id"),
                 verdict=payload.get("verdict"), note=payload.get("note"),
             )
         except ActionError as exc:

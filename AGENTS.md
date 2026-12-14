@@ -4,13 +4,14 @@ This document gives AI agents and future sessions the design intent, architectur
 
 ## Purpose & Design Philosophy
 
-`pulse-lite` exists to deliver **organic, memory-grounded proactivity** on a low token budget—inspired by serendipitous assistant nudges rather than heavyweight notification suites or rigid todo-list crons.
+`pulse-lite` exists to deliver **organic, memory-grounded proactivity** on a low token budget: an assistant that keeps track of what is going on in the user's life and reaches out at the right moment, rather than a heavyweight notification suite or a rigid todo-list cron. The design is `docs/design/threads.md`.
 
 Key principles to preserve:
 1. **Silence is a feature.** Most ticks should do nothing. Only interrupt when the decision gate clears `min_score` (default `7/10`) with a concrete reason *why now*.
-2. **Organic voice, never checklist boilerplate.** Do not reintroduce numbered `[promise]`/`[commitment]` digests as the primary output. Messages should read like 1–3 natural sentences grounded in a real past chat, memory, or Vault note.
-3. **Never block scanning on delivery caps.** `tick()` must drain up to `MAX_SCAN_PER_TICK` dirty sessions *before* returning `"capped"` for delivery, otherwise `dirty` grows unbounded on active days.
-4. **Token budget.** Extraction uses one auxiliary call per session. With `jev_gate_enabled`, the gate batches candidate ratings into one JEV request and calls the auxiliary writer only for a qualifying candidate. The default gate combines both steps in one auxiliary call. Scheduled ticks use a single stoppable in-gateway timer thread (`register(ctx)` and `ctx.on_unload`) without an outer agent turn.
+2. **Organic voice, never checklist boilerplate.** Do not reintroduce numbered `[promise]`/`[commitment]` digests as the primary output. Messages should read like 1–3 natural sentences that achieve one move for one thread, grounded in what the user actually said.
+3. **No domain code.** Threads and moves are generic. Never add per-topic schemas, slot lists, or branches on what a thread is about; the planner decides what a situation needs. The four move kinds (`ask`, `offer`, `check_in`, `remind`) describe what a message does, never its subject, and every move is sendable from its thread's text alone (fresh information is an `offer` to look it up).
+4. **Never block planning on delivery caps.** `tick()` must drain up to `MAX_SCAN_PER_TICK` dirty sessions and run one re-plan batch *before* returning `"capped"` for delivery, otherwise `dirty` and overdue reviews grow unbounded on active days.
+5. **Token budget.** The planner uses one auxiliary call per scanned session and at most one batched re-plan call per tick (only when a thread's `review_at` has passed). With `jev_gate_enabled`, the gate batches candidate ratings into one JEV request and calls the auxiliary writer only for a qualifying candidate. The default gate combines both steps in one auxiliary call. Scheduled ticks use a single stoppable in-gateway timer thread (`register(ctx)` and `ctx.on_unload`) without an outer agent turn.
 
 
 ## Engineering principles
@@ -50,9 +51,11 @@ These must hold for every design and every change.
 `__init__.py` only registers hooks, tools and commands with Hermes. All logic
 lives in `core/`, one owner per concern (see `core/__init__.py` for the map):
 `config` (settings), `clock`/`paths`, `store` (schema + migrations),
-`hermes_state` (read-only state.db), `llm`, `transcripts`, `extraction`,
-`items`, `topics`, `signals`, `gate`, `pacing`, `ledger`, `host` (gateway
-adapters), `engine` (tick + manual nudge), `runtime`, `scheduler`, `commands`.
+`hermes_state` (injection check on state.db), `llm`, `transcripts`, `scan_queue`,
+`planner` (threads from sessions + re-plans), `threads` (threads, moves,
+votes, dormancy), `signals` (gate context), `gate`, `pacing`, `ledger`,
+`host` (home chat + gateway adapters), `engine` (tick + manual nudge),
+`runtime`, `scheduler`, `commands`.
 Call and patch through the owning module (`clock.now()`,
 `signals.gather_vault_signals(...)`), never a re-export. `dashboard.py` is a
 standalone tool (page in `web/dashboard.html`), not part of the runtime.
@@ -62,11 +65,17 @@ standalone tool (page in `web/dashboard.html`), not part of the runtime.
 - **Profile home resolution (`paths.home()`):** Derives `<HERMES_HOME>` from the plugin directory's location first (`<home>/plugins/<name>` or `<home>/profiles/<p>/plugins/<name>`). Do not replace this with ambient `HERMES_HOME` or `get_hermes_home_override()` first, because CLI vs gateway processes can resolve different roots.
 - **Settings (`config.Settings`):** The only parser of `plugins.entries.pulse-lite.settings`, read through `ctx.get_config`. Every `config_schema` option in `plugin.yaml` is a field with the same default; add new options in both places.
 - **Schema (`store`):** `store.connect()` migrates an older database once, tracked by `PRAGMA user_version`. Add tables/columns only in `store.py` (new columns go in `_ADDED_COLUMNS`) and bump `SCHEMA_VERSION`.
-- **Cron self-scan exclusion:** `items.mark_dirty()` checks `state.db` (`sessions.source`) and skips `source == 'cron'` so `pulse-lite`'s own cron turns never queue themselves for scanning.
-- **Error-safe dirty queue:** `transcripts.export_messages()` returns `(messages, ok)` and `extraction.parse_scan_result()` returns `(items, resolved, parsed)`. A retryable failure (`extraction.RETRYABLE_STATUSES`) keeps the `dirty` row and backs it off (`items.retry_later`: doubling from 30 min to 12 h). `items.dirty_list()` returns only due rows, never-failed first, so a session that keeps failing can never starve fresh ones. A session with no row in `state.db` is final (`missing`) and leaves the queue without an export.
+- **Deleted chats are forgotten (`on_session_delete`):** only `reason == "delete"` (the user deleted the chat) acts: `scan_queue.forget` drops its queue row and watermark, and `threads.forget_sessions` drops its evidence and every thread left with no source chat. Archives, retention prunes and compaction forget nothing.
+- **Hermes surfaces:** pulse-lite requires Hermes >= 1.0.4 (`requires_hermes` in `plugin.yaml`), so it uses current Hermes seams directly, with no compatibility fallbacks. Transcripts and session existence are read in-process through Hermes' public read-only storage interface (`transcripts`: `persistence_assembly.open_persistence_reader`). Only the home-chat injection check queries `state.db` directly (`hermes_state`): it needs every session of a `session_key`, which that interface does not offer. Push status is the push plugin's own answer (`host.push_configured` via `gateway.platform_registry`); pushes run under Hermes' `mask_session_context`.
+- **Cron self-scan exclusion:** `runtime.on_session_end` skips `platform == 'cron'` from the hook payload, so cron turns (including pulse-lite's own) never queue themselves for scanning.
+- **Error-safe dirty queue:** `transcripts.export_messages()` returns `(messages, ok)` and `planner.parse_plan()` returns `(updates, parsed)`. A retryable failure (`planner.RETRYABLE_STATUSES`) keeps the `dirty` row and backs it off (`scan_queue.retry_later`: doubling from 30 min to 12 h). `scan_queue.dirty_list()` returns only due rows, never-failed first, so a session that keeps failing can never starve fresh ones. A session Hermes does not have (`transcripts.session_exists` is False) is final (`missing`) and leaves the queue without a read.
+- **Plans are validated, then stored (`planner` → `threads`):** `parse_plan` is the only parser of model plans. A scan update must quote a transcript line and name an existing thread id or `null`; a re-plan update must name a thread being re-planned. `threads.apply` stores only `ThreadUpdate`s. Returning `moves` supersedes a thread's planned moves; sent moves are history and never change. A failed re-plan postpones those threads (`REPLAN_RETRY_SECONDS`), so a broken model never costs a call every tick.
+- **Due moves (`threads.due_moves`):** planned moves inside their window on active, unsnoozed threads, one per thread, and a thread messaged today offers only a `remind` that became due today. How often a thread is touched is the planner's call (`not_before`, re-planned after every send); it keeps a light next touch planned for active threads, more often as a horizon nears. Signals are gate context only, never candidates. Memories come from the store chosen by `memory_source` (`auto` follows the profile's `memory.provider`: native MEMORY.md/USER.md, Hindsight or Mnemosyne); an external store is read together with the native files, which Hermes always keeps beside it (`signals.gather_memories` is the only dispatcher). Memories that came from cron runs or pulse-lite output are dropped at the source (`signals._from_automation`).
 - **Cron tool contract (`pulselite_tick`):** Returns JSON with `status` in `delivered | pushed | not_live | empty | quiet | capped | no_home | deferred | error`. A held-back gate (`gated_silent`) is reported as `status: "empty"` so standard cron prompts reply `[SILENT]` without prompt changes. Sends carry an explicit `channel` (`home | push | fallback | unverified`), which the ledger records verbatim.
 - **Delivery order (`engine._deliver`):** Home chat first (a verified, routed row in the transcript — `host.make_injector`). When the home chat is not live, the optional push sender, then the Bot Chat handoff (`not_live` + `digest`), else `deferred`. Each channel reserves its daily slot (`pacing.reserve`) before sending and releases it if the send is refused, so exactly one fallback channel fires and caps hold even when a send hangs. `pushed` returns no `digest`, so cron callers reply `[SILENT]`. Push goes through Hermes' outbound `push` platform (`host.push`); pulse-lite never talks to a push relay itself and never owns pairing/crypto. `push_send=None` (dry-run CLI) never sends. `host.push_configured()` mirrors the push plugins' resolution order (config `platforms.push` → env/`.env` → app `pairing.json`) and the https-or-loopback URL rule.
-- **No wasted gate calls:** `engine` checks quiet hours, caps, the send window, the home chat and injector availability *before* composing, so a tick that cannot deliver never spends an auxiliary call.
+- **No wasted gate calls:** `engine` checks quiet hours, caps, the send window, the home chat and injector availability *before* composing, and the gate makes no call when no text move is due, so a tick that cannot deliver never spends an auxiliary call on the decision.
+- **Reply outcomes (`threads.resolve_outcomes`):** Only a move delivered into the home chat stores a `session_key`, and only those are judged: `engaged` once a genuine user turn appears in that chat within `RESPONSE_WINDOW_HOURS` (`hermes_state.first_reply` skips every row with a `display_kind` except `steer`, and gateway admission ids), `ignored` once the window closes with Hermes' store readable. Judging runs in the tick's upkeep, before the re-plan. Outcomes are never rewritten.
+- **Why now (`gate.WHY_NOW`):** Every decision carries `why_now`. `none` holds the send back whatever the score, and `deadline` requires a `remind` move or a dated horizon; do not fold timing back into the score.
 - **Ledger:** `ledger.recorded()` records exactly one `tick_events` row per tick or manual nudge, including unexpected exceptions, and never raises into the caller.
 - **Data directory:** Runtime SQLite lives at `<home>/pulse-lite/pulse-lite.db` (outside the plugin code directory) and must never be committed.
 
@@ -96,7 +105,7 @@ the release on merge to `main`. Check a section locally with
 
 ## Keep This Repo Generic (No Env-Specific Integrations)
 
-`hermes-pulse-lite` is a **shareable, public plugin repository**. Keep all committed code generic to standard Hermes deployments (ended sessions, `state.db`, Mnemosyne, and optional Markdown vault via `HERMES_VAULT_DIR`).
+`hermes-pulse-lite` is a **shareable, public plugin repository**. Keep all committed code generic to standard Hermes deployments (ended sessions, `state.db`, the memory stores behind `memory_source` — Hermes native memory, Hindsight, Mnemosyne — and optional Markdown vault via `HERMES_VAULT_DIR`).
 
 - **Do NOT commit environment-specific integrations** (such as custom host mounts like `/saved-places-data`, profile-specific cron schedules/prompts, or personal file paths/lists) into this repository.
 - Put host-specific signal sources in a deployment-only `local_signals.py` next to the deployed `__init__.py` (see README, "Local signal sources") instead of patching plugin modules in the live copy; keep `hermes-pulse-lite/` clean for the broader audience.

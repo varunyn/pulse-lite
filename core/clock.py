@@ -1,7 +1,9 @@
 """Local time for the plugin: one timezone, quiet hours, and day keys."""
 from __future__ import annotations
 
-from datetime import datetime
+import re
+from datetime import datetime, time as dtime, timedelta
+from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 TIMEZONE = "America/Chicago"
@@ -32,3 +34,32 @@ def in_quiet_hours(dt: datetime) -> bool:
 def clock_label(ts: float) -> str:
     """A local wall-clock label such as '2:05 PM'."""
     return from_ts(ts).strftime("%I:%M %p").lstrip("0")
+
+
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_MINUTE_RE = re.compile(r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}")
+
+
+def parse_local(value: Any, *, end_of_day: bool = False) -> Optional[float]:
+    """A local `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM` as a timestamp, else None.
+
+    A bare date means its first instant, or with *end_of_day* the first
+    instant of the next day (an exclusive end).
+    """
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    try:
+        if _DATE_RE.fullmatch(raw):
+            day = datetime.combine(datetime.strptime(raw, "%Y-%m-%d").date(), dtime(), TZ)
+            return (day + timedelta(days=1) if end_of_day else day).timestamp()
+        if _MINUTE_RE.fullmatch(raw):
+            return datetime.strptime(raw[:10] + "T" + raw[11:16], "%Y-%m-%dT%H:%M").replace(tzinfo=TZ).timestamp()
+    except ValueError:
+        return None
+    return None
+
+
+def day_start(dt: datetime) -> float:
+    """The first instant of *dt*'s local day."""
+    return dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()

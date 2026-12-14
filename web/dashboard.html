@@ -122,21 +122,18 @@
   .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: .55rem .8rem; }
   .stat .k { display: block; color: var(--muted); font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
   .stat .v { display: block; font-weight: 600; font-size: 1rem; }
-  .itemgroup { border-top: 1px solid var(--line); padding: .7rem 0 .3rem; }
-  .itemgroup:first-of-type { border-top: 0; padding-top: 0; }
-  .itemgroup h4 { margin: .2rem 0 .5rem; font-size: 1rem; display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
-  .itemrow { padding: .45rem 0 .55rem; border-bottom: 1px dashed var(--line-soft); }
-  .itemrow:last-child { border-bottom: 0; }
-  .itemrow.dim { opacity: .62; }
-  .itemstatus .chip { margin-right: .35rem; }
+  .thread { border-top: 1px solid var(--line); padding: .75rem 0 .6rem; }
+  .thread:first-child { border-top: 0; padding-top: 0; }
+  .thread.dim { opacity: .62; }
+  .threadstatus .chip { margin-right: .35rem; }
   .what { display: block; font-style: italic; margin-top: .2rem; max-width: 72ch; }
   .fbui { display: inline-flex; gap: .45rem; align-items: center; flex-wrap: wrap; margin-top: .4rem; }
   .fbnote { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px;
     color: var(--ink); padding: .18rem .5rem; font: inherit; font-size: .78rem; width: 13rem; }
   .fbnote::placeholder { color: var(--muted); }
-  .itemtext { margin: 0; max-width: 78ch; }
+  .situation { margin: 0; max-width: 78ch; font-weight: 600; }
   .meta { margin: .15rem 0 .3rem; color: var(--muted); font-size: .82rem; }
-  .itemacts { margin: 0; }
+  .threadacts { margin: .35rem 0 0; }
   .bar-row { display: grid; grid-template-columns: 12rem 1fr 2.2rem; gap: .5rem;
     align-items: center; font-size: .88rem; margin: .3rem 0; }
   .bar-row .lab { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -194,10 +191,10 @@
   .chip.mute { color: var(--muted); } .chip.info { color: var(--blue); }
   .muted { color: var(--muted); } .small { font-size: .8rem; }
   .empty { color: var(--muted); font-size: .85rem; padding: .4rem 0; }
-  .topics { display: flex; flex-wrap: wrap; gap: .35rem; }
-  .topic { background: var(--panel2); border: 1px solid var(--line); border-radius: 999px;
-    padding: .1rem .6rem; font-size: .8rem; }
-  .topic b { font-variant-numeric: tabular-nums; }
+  .moves { list-style: none; margin: .3rem 0; padding: 0; font-size: .86rem; }
+  .moves li { padding: .18rem 0; max-width: 78ch; }
+  .moves .why { display: block; color: var(--muted); font-size: .8rem; margin: .1rem 0 0 .2rem; }
+  .unknowns { margin: .1rem 0 .3rem; padding-left: 1.2rem; font-size: .85rem; max-width: 78ch; }
   .act { background: var(--panel2); color: var(--ink); border: 1px solid var(--line);
     border-radius: 6px; padding: .12rem .5rem; font: inherit; font-size: .75rem;
     cursor: pointer; margin: .1rem .15rem .1rem 0; white-space: nowrap; }
@@ -234,7 +231,7 @@
 Anything that needs your attention is listed first. Press <kbd>/</kbd> to search, <kbd>r</kbd> to refresh.</p>
 <main id="main"><p class="muted">Loading profile data…</p></main>
 <div id="toast" role="status"></div>
-<footer>Buttons run the plugin&rsquo;s own actions (close, snooze, feedback) on that profile. This page refreshes every 60s while served live; data is read from each profile&rsquo;s local database.</footer>
+<footer>Buttons run the plugin&rsquo;s own actions (done, stop, snooze, feedback) on that profile. This page refreshes every 60s while served live; data is read from each profile&rsquo;s local database.</footer>
 <script>
 "use strict";
 const EMBEDDED = window.__PULSE_DATA__ || null;
@@ -242,7 +239,7 @@ let HOURS = 24, timer = null, LAST_DATA = null;
 const STATE = {
   profile: null,
   tab: "overview",
-  items: { q: "", kind: "all", state: "all", topic: "all" },
+  threads: { q: "", status: "all", kind: "all" },
   activity: { q: "", outcome: "all", verdict: "all", source: "all", score: "all" },
 };
 function initHash() {
@@ -251,7 +248,7 @@ function initHash() {
     const p = h.get("profile");
     const t = h.get("tab");
     if (p) STATE.profile = p;
-    if (t === "overview" || t === "items" || t === "activity") STATE.tab = t;
+    if (t === "overview" || t === "threads" || t === "activity") STATE.tab = t;
   } catch (_) {}
 }
 function syncHash() {
@@ -324,16 +321,14 @@ const STATUS_PLAIN = { delivered: "Posted in Hermes chat", pushed: "Sent to your
   permission_denied: "Blocked by Hermes permissions" };
 const FB_LABEL = { worth_it: "Worth it", not_worth_it: "Not worth it",
   good_silent: "Good call staying silent", should_have_spoken: "Should have spoken" };
-const KIND_PLAIN = { commitment: "You said you'd do this",
-  promise: "Hermes promised to follow up", watch: "Watching for a change",
-  curiosity: "You're curious about this" };
-const KIND_SHORT = { commitment: "Commitment", promise: "Promise",
-  watch: "Watch", curiosity: "Curiosity" };
+const MOVE_KIND = { ask: "Ask", offer: "Offer", check_in: "Check in", remind: "Remind" };
+function openThreads(p) { const by = p.threads_by_status || {}; return (by.active || 0) + (by.dormant || 0); }
+function plannedCount(p) { return Object.values(p.moves_by_kind || {}).reduce((a, n) => a + n, 0); }
 function silenceHuman(detail) {
   const d = String(detail || "").toLowerCase();
   if (d.includes("waiting for spontaneous")) return "Waiting for its next check-in time";
-  if (d.includes("decision gate held back")) return "Checked candidates — none worth interrupting you";
-  if (d.includes("no candidates")) return "Nothing to follow up on yet";
+  if (d.includes("decision gate held back")) return "Checked due moves — none worth interrupting you";
+  if (d.includes("no due moves")) return "No planned move is due yet";
   if (d.includes("already nudged") || d.includes("cap reached")) return "Daily limit already reached";
   if (d.includes("quiet hours")) return "Quiet hours (10pm–7am)";
   return String(detail || "(no reason recorded)");
@@ -357,10 +352,10 @@ function plainSummary(p, last) {
   }
   const nxt = nextCheckIn(p);
   if (nxt.text !== "—") s += " Next check-in: " + nxt.text.charAt(0).toLowerCase() + nxt.text.slice(1) + ".";
-  const open = (p.items_by_status || {}).open ?? (p.open_items || []).length;
-  const topicCount = (p.open_topics || []).length;
-  s += " It's keeping an eye on " + plural(open, "thing", "things") +
-       (topicCount ? " across " + plural(topicCount, "topic", "topics") : "") + ", and " +
+  const by = p.threads_by_status || {};
+  s += " It's following " + plural(by.active || 0, "active thread", "active threads") +
+       (by.dormant ? " (" + by.dormant + " resting)" : "") +
+       " with " + plural(plannedCount(p), "planned move", "planned moves") + ", and " +
        (p.dirty_count ? plural(p.dirty_count, "chat is", "chats are") + " waiting to be read."
                       : "no chats are waiting to be read.");
   return s;
@@ -412,7 +407,7 @@ function profileAlerts(p) {
 }
 function profileHealth(p) {
   const ev = p.events || {};
-  const openCount = (p.items_by_status || {}).open ?? (p.open_items || []).length;
+  const openCount = openThreads(p);
   const sent = ev.confirmed_sent ?? ((ev.by_status?.pushed || 0) + (ev.by_status?.delivered || 0));
   const handoffs = ev.fallback_handoffs ?? 0;
   let health, healthCls;
@@ -431,7 +426,7 @@ function activeProfile(data) {
   if (!list.length) return null;
   const found = list.find(p => p.profile === STATE.profile);
   if (found) return found;
-  const preferred = list.find(p => (p.events?.total || 0) > 0 || (p.open_items?.length || 0) > 0);
+  const preferred = list.find(p => (p.events?.total || 0) > 0 || (p.threads?.length || 0) > 0);
   const chosen = preferred || list[0];
   STATE.profile = chosen.profile;
   return chosen;
@@ -447,21 +442,17 @@ function activityOutcomeGroup(e) {
   if (st === "error" || st === "no_home" || st === "no_injector" || st === "no_ctx" || st === "permission_denied") return "error";
   return "other";
 }
-function filterItems(items, f) {
+function filterThreads(list, f) {
   const now = Date.now() / 1000;
   const q = String(f.q || "").trim().toLowerCase();
-  return (items || []).filter(i => {
-    if (f.kind !== "all" && i.kind !== f.kind) return false;
-    if (f.topic !== "all" && (i.topic || "(no topic)") !== f.topic) return false;
-    const snoozed = !!(i.snooze_until && i.snooze_until > now);
-    const vote = i.feedback && i.feedback.vote;
-    if (f.state === "active" && snoozed) return false;
-    if (f.state === "snoozed" && !snoozed) return false;
-    if (f.state === "liked" && vote !== "liked") return false;
-    if (f.state === "meh" && vote !== "meh") return false;
-    if (f.state === "due" && !i.due) return false;
+  return (list || []).filter(t => {
+    const snoozed = !!(t.snooze_until && t.snooze_until > now);
+    if (f.status === "snoozed" ? !snoozed : f.status !== "all" && t.status !== f.status) return false;
+    if (f.kind !== "all" && !(t.planned || []).some(m => m.kind === f.kind)) return false;
     if (q) {
-      const hay = [i.text, i.topic, KIND_PLAIN[i.kind] || i.kind, i.due, "#" + i.id]
+      const moves = (t.planned || []).concat(t.sent || []);
+      const hay = [t.situation, t.horizon, "#" + t.id, ...(t.known || []), ...(t.unknown || []),
+        ...moves.flatMap(m => [m.brief, m.why, MOVE_KIND[m.kind] || m.kind])]
         .filter(Boolean).join(" ").toLowerCase();
       if (!hay.includes(q)) return false;
     }
@@ -483,9 +474,8 @@ function filterActivity(events, f) {
     if (f.score === "ge7" && (sc === null || sc < 7)) return false;
     if (f.score === "lt7" && (sc === null || sc >= 7)) return false;
     if (q) {
-      const itemText = (e.items || []).map(i => (i.topic || "") + " " + (i.text || "")).join(" ");
       const hay = [e.message, e.candidate, e.detail, e.reason, e.status, e.channel,
-        STATUS_PLAIN[e.status], itemText, e.feedback && e.feedback.note]
+        STATUS_PLAIN[e.status], e.thread && e.thread.situation, e.feedback && e.feedback.note]
         .filter(Boolean).join(" ").toLowerCase();
       if (!hay.includes(q)) return false;
     }
@@ -493,9 +483,17 @@ function filterActivity(events, f) {
   });
 }
 
+function responsesLabel(r) {
+  // Messages sent into the home chat that the user answered within the window.
+  if (!r) return "—";
+  const judged = (r.engaged || 0) + (r.ignored || 0);
+  const pending = r.pending ? ` (${r.pending} waiting)` : "";
+  if (!judged) return (r.pending ? "Waiting for replies" : "No messages yet") + pending;
+  return `${r.engaged} of ${judged} messages (${Math.round((r.rate || 0) * 100)}%)` + pending;
+}
 function renderOverview(p) {
   const ev = p.events || {};
-  const openCount = (p.items_by_status || {}).open ?? (p.open_items || []).length;
+  const openCount = openThreads(p);
   const last = (ev.recent || [])[0] || null;
   const summary = plainSummary(p, last);
   const needsVerdict = (ev.recent || []).filter(e => !e.feedback && (e.eligible_verdicts || []).length).length;
@@ -504,9 +502,11 @@ function renderOverview(p) {
     ["Checks run", (ev.total ?? 0) + " in " + (ev.window_hours ?? 24) + "h"],
     ["Last check", last ? fmtAgo(last.ts) : "—"],
     ["Waiting to be read", p.dirty_count ? plural(p.dirty_count, "chat", "chats") : "Nothing waiting"],
-    ["Being tracked", plural(openCount, "item", "items")],
+    ["Threads", plural(openCount, "open thread", "open threads")],
+    ["Planned moves", plannedCount(p) + (p.due_moves ? " · " + p.due_moves + " due now" : "")],
     ["Chats read so far", p.scans_total ?? 0],
     ["Home chat", homeChatState(p).short],
+    ["Replied to", responsesLabel(ev.responses)],
   ].map(([k, v]) => `<div class="stat"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join("");
 
   const outcomes = {};
@@ -528,8 +528,8 @@ function renderOverview(p) {
   if (needsVerdict > 0) {
     quickParts.push(`<button class="pill" data-jump="needs-verdict">${plural(needsVerdict, "check", "checks")} awaiting verdict →</button>`);
   }
-  for (const t of (p.open_topics || []).slice(0, 6)) {
-    quickParts.push(`<button class="pill" data-jump-topic="${esc(t.topic)}">${esc(t.topic)} <span class="pill-count">${t.count}</span></button>`);
+  for (const [k, n] of Object.entries(p.moves_by_kind || {}).sort((a, b) => b[1] - a[1])) {
+    quickParts.push(`<button class="pill" data-jump-kind="${esc(k)}">${esc(MOVE_KIND[k] || k)} moves <span class="pill-count">${n}</span></button>`);
   }
   const quickBar = quickParts.length
     ? `<div class="quick-links"><span class="muted small">Quick focus:</span>${quickParts.join("")}</div>`
@@ -556,7 +556,7 @@ function renderOverview(p) {
             rowClass: k => Number(k.replace("Score ", "")) < minScore ? "below" : "" }) +
           `<p class="small muted">Sends need a score of ${minScore} or more; dimmed bars fell short.</p>` :
         '<p class="empty">It hasn&rsquo;t scored anything in this window yet — scoring only happens when a check-in time arrives.</p>') +
-      `<p class="small muted">In this window it looked at ${plural(ev.candidates_total ?? 0, "possible nudge", "possible nudges")}, read ${plural(ev.scanned_total ?? 0, "chat", "chats")}, and found ${plural(ev.items_found_total ?? 0, "new thing", "new things")} to track.</p></div>` +
+      `<p class="small muted">In this window it looked at ${plural(ev.candidates_total ?? 0, "due move", "due moves")}, read ${plural(ev.scanned_total ?? 0, "chat", "chats")}, updated ${plural(ev.threads_updated_total ?? 0, "thread", "threads")} from them, and re-planned ${plural(ev.threads_replanned_total ?? 0, "thread", "threads")} on review.</p></div>` +
     renderQueue(p) +
     renderLifecycle(p) +
     `</div>`;
@@ -574,6 +574,7 @@ function renderToday(p) {
   const s = p.settings || {};
   const nxt = nextCheckIn(p);
   const hc = homeChatState(p);
+  const nm = p.next_move;
   const fallbackName = s.allow_push_fallback ? "Phone (push)" : s.allow_bot_chat_fallback ? "Bot Chat handoff" : "None";
   return `<div class="panel"><h3>Today</h3>` +
     meter("Posted in home chat", t.home_sent, t.cap, "var(--green)") +
@@ -581,6 +582,7 @@ function renderToday(p) {
     `<dl class="kv">` +
       `<dt>Next check-in</dt><dd><span class="chip ${nxt.cls}">${esc(nxt.text)}</span></dd>` +
       `<dt>Home chat</dt><dd><span class="chip ${hc.cls}">${esc(hc.short)}</span></dd>` +
+      `<dt>Next move</dt><dd>${nm ? `<span class="chip info">${esc(MOVE_KIND[nm.kind] || nm.kind)}</span> ${esc(nm.brief)}` : '<span class="muted">None due</span>'}</dd>` +
       `<dt>Fallback</dt><dd>${esc(fallbackName)}</dd>` +
       `<dt>Send hours</dt><dd>${esc(t.send_hours)} · quiet ${esc(t.quiet_hours)}</dd>` +
       `<dt>Gate</dt><dd>score ≥ ${esc(s.min_score ?? 7)}${s.jev_gate_enabled ? " · JEV" : ""}` +
@@ -630,7 +632,7 @@ function renderQueue(p) {
     : '<p class="empty">Nothing waiting — every ended chat has been read.</p>';
   const sHtml = scans.length
     ? `<ul class="queue">` + scans.slice(0, 5).map(r =>
-        `<li><span class="t">${r.items_found ? `<span class="chip ok">+${r.items_found}</span> ` : ""}` +
+        `<li><span class="t">${r.threads_changed ? `<span class="chip ok">+${r.threads_changed}</span> ` : ""}` +
         (r.title ? esc(r.title) : `<span class="muted">${esc(String(r.session_id).slice(0, 26))}</span>`) + `</span>` +
         `<span class="when">${fmtAgo(r.scanned_at)}</span></li>`).join("") + `</ul>`
     : '<p class="empty">No chats read yet.</p>';
@@ -638,120 +640,131 @@ function renderQueue(p) {
     `<h3 style="margin-top:.9rem">Recently read</h3>${sHtml}</div>`;
 }
 function renderLifecycle(p) {
-  const by = p.items_by_status || {};
-  const LABEL = { open: "Open — being watched", delivered: "Nudged about", done: "Done", cancelled: "Resolved / dropped" };
-  const COLOR = { open: "var(--blue)", delivered: "var(--accent)", done: "var(--green)", cancelled: "var(--slate)" };
+  const by = p.threads_by_status || {};
+  const LABEL = { active: "Active", dormant: "Dormant — resting", closed: "Closed" };
+  const COLOR = { active: "var(--blue)", dormant: "var(--slate)", closed: "var(--green)" };
   const rows = {};
-  for (const k of ["open", "delivered", "done", "cancelled"]) if (by[k]) rows[LABEL[k]] = by[k];
+  for (const k of ["active", "dormant", "closed"]) if (by[k]) rows[LABEL[k]] = by[k];
   for (const [k, v] of Object.entries(by)) if (!LABEL[k]) rows[k] = v;
   const colorOf = lab => COLOR[Object.keys(LABEL).find(k => LABEL[k] === lab)] || "var(--slate)";
-  return `<div class="panel"><h3>Everything it has tracked</h3>${bars(rows, colorOf, { keepOrder: true })}</div>`;
+  const kinds = {};
+  for (const [k, v] of Object.entries(p.moves_by_kind || {})) kinds[MOVE_KIND[k] || k] = v;
+  return `<div class="panel"><h3>Threads by status</h3>${bars(rows, colorOf, { keepOrder: true })}` +
+    `<h3 style="margin-top:.9rem">Planned moves by kind</h3>${bars(kinds, () => "var(--violet)")}</div>`;
 }
 
-function renderItemsList(p) {
-  const allItems = p.open_items || [];
-  if (!allItems.length) {
-    return '<p class="empty">Nothing being tracked right now. New follow-ups appear here after a chat ends and is read.</p>';
+function voteChip(vote, days) {
+  const chip = (cls, label) => `<span class="chip ${cls}">${esc(label)}</span>`;
+  if (vote === "done") return chip("ok", "Done ✓");
+  if (vote === "stop") return chip("bad", "Stopped");
+  if (vote === "snooze") return chip("warn", "Snoozed" + (days ? " for " + days + "d" : ""));
+  if (vote === "meh") return chip("bad", "You marked this Meh");
+  if (vote === "liked") return chip("ok", "You liked this");
+  return "";
+}
+function moveWindow(m) {
+  if (m.not_before && m.expires) return m.not_before + " → " + m.expires;
+  return m.not_before || m.expires || "";
+}
+function renderMove(m, sent) {
+  const parts = sent
+    ? [m.sent ? "sent " + m.sent : "", m.outcome || ""]
+    : [moveWindow(m)];
+  const meta = parts.filter(Boolean).map(esc).join(" · ");
+  return `<li><span class="chip ${sent ? "mute" : "info"}">${esc(MOVE_KIND[m.kind] || m.kind)}</span> ` +
+    `${esc(m.brief)}${meta ? ` <span class="muted small">${meta}</span>` : ""}` +
+    (!sent && m.why ? `<span class="why">Why: ${esc(m.why)}</span>` : "") + `</li>`;
+}
+function renderThreadList(p) {
+  const all = p.threads || [];
+  if (!all.length) {
+    return '<p class="empty">No threads yet. Ongoing situations appear here after a chat ends and is read.</p>';
   }
-  const filtered = filterItems(allItems, STATE.items);
-  if (!filtered.length) {
-    return '<p class="empty">No tracked items match the current filters.</p>';
-  }
-  const actBtn = (profile, action, label, id, topic, days, danger) =>
-    `<button class="act${danger ? " danger" : ""}"${EMBEDDED ? " disabled" : ""} data-profile="${esc(profile)}" ` +
-    `data-action="${action}" data-id="${id}" data-topic="${esc(topic || "")}"` +
-    `${days ? ` data-days="${days}"` : ""}>${label}</button>`;
-  const groups = new Map();
-  for (const i of filtered) {
-    const t = i.topic || "(no topic)";
-    if (!groups.has(t)) groups.set(t, []);
-    groups.get(t).push(i);
-  }
+  const filtered = filterThreads(all, STATE.threads);
+  if (!filtered.length) return '<p class="empty">No threads match the current filters.</p>';
+  const actBtn = (action, label, id, days, danger) =>
+    `<button class="act${danger ? " danger" : ""}"${EMBEDDED ? " disabled" : ""} data-profile="${esc(p.profile)}" ` +
+    `data-action="${action}" data-id="${id}"${days ? ` data-days="${days}"` : ""}>${label}</button>`;
   const now = Date.now() / 1000;
-  return [...groups.entries()].map(([topic, list]) => {
-    const rows = list.map(i => {
-      const snoozed = i.snooze_until && i.snooze_until > now;
-      const fb = i.feedback && i.feedback.vote;
-      let chips = `<span class="itemstatus"></span>`;
-      if (snoozed) chips += ` <span class="chip warn">Snoozed until ${fmtTime(i.snooze_until)}</span>`;
-      if (fb === "meh") chips += ` <span class="chip bad">You marked this Meh</span>`;
-      else if (fb === "liked") chips += ` <span class="chip ok">You liked this</span>`;
-      else if (fb === "snooze" && !snoozed) chips += ` <span class="chip warn">Snoozed</span>`;
-      return `<div class="itemrow${snoozed ? " dim" : ""}"><p class="itemtext">${longText(i.text)}</p>` +
-      `<p class="meta">${esc(KIND_PLAIN[i.kind] || i.kind)} · ${fmtAgo(i.created_at)}` +
-      `${i.due ? " · Due " + esc(i.due) : ""} · #${i.id}</p>` +
-      `<p class="itemacts">${chips}${actBtn(p.profile, "done", "Done", i.id, i.topic, null, true)}` +
-      `${actBtn(p.profile, "snooze", "Snooze 3d", i.id, i.topic, 3)}` +
-      `${actBtn(p.profile, "meh", "Meh", i.id, i.topic, null)}` +
-      `${actBtn(p.profile, "liked", "Liked", i.id, i.topic, null)}</p></div>`;
-    }).join("");
-    return `<div class="itemgroup"><h4>${esc(topic)}` +
-      (list.length > 1 ? ` <span class="chip mute">×${list.length} similar</span>` : "") +
-      `</h4>${rows}</div>`;
+  return filtered.map(t => {
+    const snoozed = t.snooze_until && t.snooze_until > now;
+    const vote = t.feedback && t.feedback.vote;
+    let chips = `<span class="threadstatus">${vote && !(vote === "snooze" && snoozed) ? voteChip(vote) : ""}</span>`;
+    if (t.status === "dormant") chips += ` <span class="chip mute">Dormant</span>`;
+    if (snoozed) chips += ` <span class="chip warn">Snoozed until ${fmtTime(t.snooze_until)}</span>`;
+    const meta = [
+      t.horizon && t.horizon !== "none" ? "Horizon: " + t.horizon : "",
+      "discussed " + fmtAgo(t.touched_at),
+      t.last_nudged_at ? "last nudged " + fmtAgo(t.last_nudged_at) : "",
+      t.review_at ? "review " + t.review_at : "",
+      "#" + t.id,
+    ].filter(Boolean).map(esc).join(" · ");
+    const unknown = (t.unknown || []).length
+      ? `<p class="small muted" style="margin:.2rem 0 0">Still open:</p><ul class="unknowns">` +
+        t.unknown.map(u => `<li>${esc(u)}</li>`).join("") + `</ul>` : "";
+    const planned = (t.planned || []).length
+      ? `<ul class="moves" aria-label="Planned moves">${t.planned.map(m => renderMove(m, false)).join("")}</ul>`
+      : '<p class="small muted" style="margin:.3rem 0">No move planned — it will be re-planned at its review.</p>';
+    const sent = (t.sent || []).length
+      ? `<p class="small muted" style="margin:.3rem 0 0">Recently sent:</p>` +
+        `<ul class="moves" aria-label="Recently sent moves">${t.sent.map(m => renderMove(m, true)).join("")}</ul>` : "";
+    return `<article class="thread${snoozed || t.status === "dormant" ? " dim" : ""}">` +
+      `<p class="situation">${longText(t.situation)}</p><p class="meta">${meta}</p>` +
+      unknown + planned + sent +
+      `<p class="threadacts">${chips}${actBtn("done", "Done", t.id, null, true)}` +
+      `${actBtn("stop", "Stop", t.id, null, true)}` +
+      `${actBtn("snooze", "Snooze 3d", t.id, 3)}` +
+      `${actBtn("meh", "Meh", t.id)}${actBtn("liked", "Liked", t.id)}</p></article>`;
   }).join("");
 }
 
-function itemsFilterMeta(p) {
-  const allItems = p.open_items || [];
-  const filtered = filterItems(allItems, STATE.items);
-  const totalOpen = (p.items_by_status || {}).open ?? allItems.length;
-  const f = STATE.items;
-  const isFiltered = !!(f.q.trim() || f.kind !== "all" || f.state !== "all" || f.topic !== "all");
-  let msg = `Showing ${filtered.length} of ${allItems.length} tracked items`;
-  if (totalOpen > allItems.length) msg += ` (newest ${allItems.length} of ${totalOpen} open)`;
+function threadFilterMeta(p) {
+  const all = p.threads || [];
+  const filtered = filterThreads(all, STATE.threads);
+  const by = p.threads_by_status || {};
+  const totalOpen = (by.active || 0) + (by.dormant || 0);
+  const f = STATE.threads;
+  const isFiltered = !!(f.q.trim() || f.status !== "all" || f.kind !== "all");
+  let msg = `Showing ${filtered.length} of ${all.length} threads`;
+  if (totalOpen > all.length) msg += ` (most recent ${all.length} of ${totalOpen} open)`;
   return `<span>${esc(msg)}</span>` +
-    (isFiltered ? `<button class="link-btn" id="resetItemFilters">Reset filters</button>` : "");
+    (isFiltered ? `<button class="link-btn" id="resetThreadFilters">Reset filters</button>` : "");
 }
 
-function renderItemsTab(p) {
-  const allItems = p.open_items || [];
+function renderThreadsTab(p) {
+  const all = p.threads || [];
+  const f = STATE.threads;
+  const statusCounts = { active: 0, dormant: 0, snoozed: 0 };
   const kindCounts = {};
-  const topicCounts = new Map();
-  for (const i of allItems) {
-    kindCounts[i.kind] = (kindCounts[i.kind] || 0) + 1;
-    const t = i.topic || "(no topic)";
-    topicCounts.set(t, (topicCounts.get(t) || 0) + 1);
+  const now = Date.now() / 1000;
+  for (const t of all) {
+    statusCounts[t.status] = (statusCounts[t.status] || 0) + 1;
+    if (t.snooze_until && t.snooze_until > now) statusCounts.snoozed++;
+    for (const k of new Set((t.planned || []).map(m => m.kind))) kindCounts[k] = (kindCounts[k] || 0) + 1;
   }
-  const topics = [...topicCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  if (STATE.items.topic !== "all" && !topicCounts.has(STATE.items.topic)) {
-    topicCounts.set(STATE.items.topic, 0);
-    topics.push([STATE.items.topic, 0]);
-  }
-  const topicOpts = `<option value="all"${STATE.items.topic === "all" ? " selected" : ""}>All topics (${topics.length})</option>` +
-    topics.map(([t, c]) => `<option value="${esc(t)}"${STATE.items.topic === t ? " selected" : ""}>${esc(t)} (${c})</option>`).join("");
-
-  const kindPills = [["all", "All kinds", allItems.length]]
-    .concat(["commitment", "promise", "watch", "curiosity"]
-      .filter(k => kindCounts[k] || STATE.items.kind === k)
-      .map(k => [k, KIND_SHORT[k] || k, kindCounts[k] || 0]))
-    .map(([k, lab, n]) =>
-      `<button class="pill" data-item-kind="${k}" aria-pressed="${STATE.items.kind === k}">${esc(lab)} <span class="pill-count">${n}</span></button>`
+  const statusPills = [["all", "Any status", all.length], ["active", "Active", statusCounts.active],
+    ["dormant", "Dormant", statusCounts.dormant], ["snoozed", "Snoozed", statusCounts.snoozed]]
+    .map(([s, lab, n]) =>
+      `<button class="pill" data-thread-status="${s}" aria-pressed="${f.status === s}">${esc(lab)} <span class="pill-count">${n}</span></button>`
     ).join("");
-
-  const statePills = [
-    ["all", "Any state"],
-    ["active", "Active"],
-    ["snoozed", "Snoozed"],
-    ["due", "Has due date"],
-    ["liked", "Liked"],
-    ["meh", "Meh"],
-  ].map(([s, lab]) =>
-    `<button class="pill" data-item-state="${s}" aria-pressed="${STATE.items.state === s}">${esc(lab)}</button>`
-  ).join("");
-
+  const kindPills = [["all", "Any move", all.length]]
+    .concat(Object.keys(MOVE_KIND).filter(k => kindCounts[k] || f.kind === k)
+      .map(k => [k, MOVE_KIND[k], kindCounts[k] || 0]))
+    .map(([k, lab, n]) =>
+      `<button class="pill" data-move-kind="${k}" aria-pressed="${f.kind === k}">${esc(lab)} <span class="pill-count">${n}</span></button>`
+    ).join("");
   return `<div class="panel">` +
-    `<div class="filterbar" role="region" aria-label="Tracked item filters">` +
+    `<div class="filterbar" role="region" aria-label="Thread filters">` +
       `<div class="filter-row">` +
-        `<input class="search-input" id="itemSearch" type="search" value="${esc(STATE.items.q)}" placeholder="Search items or topics…" aria-label="Search tracked items">` +
-        `<select class="filter-select" id="itemTopicFilter" aria-label="Filter by topic">${topicOpts}</select>` +
+        `<input class="search-input" id="threadSearch" type="search" value="${esc(f.q)}" placeholder="Search situations, unknowns, moves…" aria-label="Search threads">` +
       `</div>` +
       `<div class="filter-row">` +
-        `<div class="pills" role="group" aria-label="Item kind">${kindPills}</div>` +
-        `<div class="pills" role="group" aria-label="Item state">${statePills}</div>` +
+        `<div class="pills" role="group" aria-label="Thread status">${statusPills}</div>` +
+        `<div class="pills" role="group" aria-label="Planned move kind">${kindPills}</div>` +
       `</div>` +
-      `<div class="filter-meta" id="itemsMeta">${itemsFilterMeta(p)}</div>` +
+      `<div class="filter-meta" id="threadMeta">${threadFilterMeta(p)}</div>` +
     `</div>` +
-    `<div id="itemsResults">${renderItemsList(p)}</div>` +
+    `<div id="threadResults">${renderThreadList(p)}</div>` +
     `</div>`;
 }
 
@@ -783,8 +796,8 @@ function renderActivityRows(p) {
     const unverified = dstate === "unverified";
     const outcomeKey = handoff || unverified ? dstate : e.status;
     const isWaiting = String(e.detail || "").startsWith("waiting for spontaneous");
-    const itemsLine = e.items && e.items.length
-      ? `<span class="what muted">About: ${longText(e.items.map(i => i.text).join(" · "))}</span>`
+    const threadLine = e.thread
+      ? `<span class="what muted">About: ${longText(e.thread.situation)}</span>`
       : "";
     let what = "";
     if (confirmed) {
@@ -792,18 +805,20 @@ function renderActivityRows(p) {
         ? `<span class="what">“${longText(e.message)}”</span>`
         : e.candidate
           ? `<span class="what muted">Considered: ${longText(e.candidate)}</span>`
-          : itemsLine;
+          : threadLine;
+      if (e.message) what += threadLine;
     } else if (handoff || unverified) {
       const label = handoff ? "Handed off" : "Accepted by the gateway";
       what = (e.message ? `<span class="what muted">${label}: “${longText(e.message)}”</span>` : "") +
         (e.candidate ? `<span class="what muted">Considered: ${longText(e.candidate)}</span>` : "") ||
-        itemsLine;
+        threadLine;
     } else {
+      const nm = p.next_move;
       what = (e.message ? `<span class="what muted">Draft (not sent): “${longText(e.message)}”</span>` : "") +
         (e.candidate ? `<span class="what muted">Considered: ${longText(e.candidate)}</span>` : "") ||
-        itemsLine ||
-        (isWaiting && p.next_candidate
-          ? `<span class="what muted">Next check-in would consider: ${esc(p.next_candidate.topic || "")} — ${longText(p.next_candidate.text)}</span>` : "");
+        threadLine ||
+        (isWaiting && nm
+          ? `<span class="what muted">Next check-in would consider: ${esc(MOVE_KIND[nm.kind] || nm.kind)} — ${longText(nm.brief)}</span>` : "");
     }
     const detailLine = isWaiting
       ? `<br><span class="muted small">Not check-in time yet` +
@@ -904,20 +919,21 @@ function renderActivityTab(p) {
     `</div>`;
 }
 
-function updateItemsResults(p) {
-  const res = document.getElementById("itemsResults");
-  const meta = document.getElementById("itemsMeta");
-  if (res) res.innerHTML = renderItemsList(p);
-  if (meta) meta.innerHTML = itemsFilterMeta(p);
-  document.querySelectorAll("[data-item-kind]").forEach(b =>
-    b.setAttribute("aria-pressed", String(b.dataset.itemKind === STATE.items.kind)));
-  document.querySelectorAll("[data-item-state]").forEach(b =>
-    b.setAttribute("aria-pressed", String(b.dataset.itemState === STATE.items.state)));
-  const reset = document.getElementById("resetItemFilters");
-  if (reset) reset.addEventListener("click", () => {
-    STATE.items = { q: "", kind: "all", state: "all", topic: "all" };
-    render(LAST_DATA);
-  });
+function resetThreadFilters() {
+  STATE.threads = { q: "", status: "all", kind: "all" };
+  render(LAST_DATA);
+}
+function updateThreadResults(p) {
+  const res = document.getElementById("threadResults");
+  const meta = document.getElementById("threadMeta");
+  if (res) res.innerHTML = renderThreadList(p);
+  if (meta) meta.innerHTML = threadFilterMeta(p);
+  document.querySelectorAll("[data-thread-status]").forEach(b =>
+    b.setAttribute("aria-pressed", String(b.dataset.threadStatus === STATE.threads.status)));
+  document.querySelectorAll("[data-move-kind]").forEach(b =>
+    b.setAttribute("aria-pressed", String(b.dataset.moveKind === STATE.threads.kind)));
+  const reset = document.getElementById("resetThreadFilters");
+  if (reset) reset.addEventListener("click", resetThreadFilters);
 }
 
 function updateActivityResults(p) {
@@ -955,7 +971,7 @@ function renderProfileView(data) {
   const evCount = (p.events && p.events.recent ? p.events.recent.length : 0);
   const tabDefs = [
     ["overview", "Overview", null],
-    ["items", "Tracked items", h.openCount],
+    ["threads", "Threads", h.openCount],
     ["activity", "Recent activity", evCount],
   ];
   const tabsHtml = `<div class="tabs" role="tablist" aria-label="Dashboard sections">` +
@@ -966,7 +982,7 @@ function renderProfileView(data) {
 
   let bodyHtml = "";
   if (STATE.tab === "overview") bodyHtml = renderOverview(p);
-  else if (STATE.tab === "items") bodyHtml = renderItemsTab(p);
+  else if (STATE.tab === "threads") bodyHtml = renderThreadsTab(p);
   else bodyHtml = renderActivityTab(p);
 
   return profileBar +
@@ -987,7 +1003,7 @@ function bindEvents(data) {
       const next = btn.dataset.profileTab;
       if (next && next !== STATE.profile) {
         STATE.profile = next;
-        STATE.items.topic = "all";
+        STATE.threads.kind = "all";
         render(LAST_DATA);
       }
     });
@@ -1016,47 +1032,35 @@ function bindEvents(data) {
     });
   });
 
-  document.querySelectorAll("[data-jump-topic]").forEach(btn => {
+  document.querySelectorAll("[data-jump-kind]").forEach(btn => {
     btn.addEventListener("click", () => {
-      STATE.tab = "items";
-      STATE.items = { q: "", kind: "all", state: "all", topic: btn.dataset.jumpTopic };
+      STATE.tab = "threads";
+      STATE.threads = { q: "", status: "all", kind: btn.dataset.jumpKind };
       render(LAST_DATA);
     });
   });
 
-  const itemSearch = document.getElementById("itemSearch");
-  if (itemSearch) {
-    itemSearch.addEventListener("input", e => {
-      STATE.items.q = e.target.value;
-      updateItemsResults(p);
+  const threadSearch = document.getElementById("threadSearch");
+  if (threadSearch) {
+    threadSearch.addEventListener("input", e => {
+      STATE.threads.q = e.target.value;
+      updateThreadResults(p);
     });
   }
-  const itemTopic = document.getElementById("itemTopicFilter");
-  if (itemTopic) {
-    itemTopic.addEventListener("change", e => {
-      STATE.items.topic = e.target.value;
-      updateItemsResults(p);
-    });
-  }
-  document.querySelectorAll("[data-item-kind]").forEach(btn => {
+  document.querySelectorAll("[data-thread-status]").forEach(btn => {
     btn.addEventListener("click", () => {
-      STATE.items.kind = btn.dataset.itemKind;
-      updateItemsResults(p);
+      STATE.threads.status = btn.dataset.threadStatus;
+      updateThreadResults(p);
     });
   });
-  document.querySelectorAll("[data-item-state]").forEach(btn => {
+  document.querySelectorAll("[data-move-kind]").forEach(btn => {
     btn.addEventListener("click", () => {
-      STATE.items.state = btn.dataset.itemState;
-      updateItemsResults(p);
+      STATE.threads.kind = btn.dataset.moveKind;
+      updateThreadResults(p);
     });
   });
-  const resetItems = document.getElementById("resetItemFilters");
-  if (resetItems) {
-    resetItems.addEventListener("click", () => {
-      STATE.items = { q: "", kind: "all", state: "all", topic: "all" };
-      render(LAST_DATA);
-    });
-  }
+  const resetThreads = document.getElementById("resetThreadFilters");
+  if (resetThreads) resetThreads.addEventListener("click", resetThreadFilters);
 
   const actSearch = document.getElementById("actSearch");
   if (actSearch) {
@@ -1107,7 +1111,7 @@ function render(data) {
   LOAD_FAILED = null;
   paintUpdated();
   const activeEl = document.activeElement;
-  const focusId = activeEl && (activeEl.id === "itemSearch" || activeEl.id === "actSearch") ? activeEl.id : null;
+  const focusId = activeEl && (activeEl.id === "threadSearch" || activeEl.id === "actSearch") ? activeEl.id : null;
   const selStart = focusId ? activeEl.selectionStart : null;
   const selEnd = focusId ? activeEl.selectionEnd : null;
 
@@ -1198,11 +1202,11 @@ document.addEventListener("keydown", ev => {
   const tag = (ev.target && ev.target.tagName) || "";
   if (ev.metaKey || ev.ctrlKey || ev.altKey || /INPUT|TEXTAREA|SELECT/.test(tag)) return;
   if (ev.key === "/") {
-    const box = document.getElementById("itemSearch") || document.getElementById("actSearch");
+    const box = document.getElementById("threadSearch") || document.getElementById("actSearch");
     if (box) { ev.preventDefault(); box.focus(); }
     else if (LAST_DATA) {
-      ev.preventDefault(); STATE.tab = "items"; render(LAST_DATA);
-      document.getElementById("itemSearch")?.focus();
+      ev.preventDefault(); STATE.tab = "threads"; render(LAST_DATA);
+      document.getElementById("threadSearch")?.focus();
     }
   } else if (ev.key === "r" && !EMBEDDED) load();
 });
@@ -1220,7 +1224,7 @@ function showToast(msg, bad) {
 document.addEventListener("click", async (ev) => {
   const btn = ev.target.closest(".act");
   if (!btn || EMBEDDED) return;
-  const { profile, action, id, topic, days } = btn.dataset;
+  const { profile, action, id, days } = btn.dataset;
   if (action === "tick_feedback") {
     const eventId = Number(btn.dataset.eventId);
     const noteInput = btn.closest("tr")?.querySelector(".fbnote");
@@ -1253,13 +1257,14 @@ document.addEventListener("click", async (ev) => {
     }
     return;
   }
-  if (action === "done" && !confirm("Close item #" + id + "? It will not be nudged again.")) return;
+  if ((action === "done" || action === "stop") && !confirm(
+      (action === "done" ? "Mark thread #" + id + " done?" : "Stop thread #" + id + "?") +
+      " It will not be nudged about again.")) return;
   btn.disabled = true;
   try {
     const r = await fetch("/api/action", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ profile, action,
-        item_id: Number(id), topic: topic || undefined,
+      body: JSON.stringify({ profile, action, thread_id: Number(id),
         days: days ? Number(days) : undefined }),
     });
     let payload = {};
@@ -1270,23 +1275,16 @@ document.addEventListener("click", async (ev) => {
       err.actionStatus = payload.status;
       throw err;
     }
-    // Optimistic on-row feedback: show the effect on the item itself right
-    // away (the reload below then re-renders the authoritative state).
-    const row = btn.closest(".itemrow");
-    if (row) {
-      const slot = row.querySelector(".itemstatus");
-      const chip = (cls, label) => `<span class="chip ${cls}">${label}</span>`;
-      if (slot) {
-        if (action === "done") slot.innerHTML = chip("ok", "Done ✓");
-        else if (action === "snooze") slot.innerHTML = chip("warn", "Snoozed" +
-          (days ? " for " + days + "d" : ""));
-        else if (action === "meh") slot.innerHTML = chip("bad", "You marked this Meh");
-        else if (action === "liked") slot.innerHTML = chip("ok", "You liked this");
-      }
-      if (action === "done" || action === "snooze") row.classList.add("dim");
-      row.querySelectorAll(".act").forEach(b => { b.disabled = true; });
+    // Optimistic on-card feedback: show the effect on the thread right away
+    // (the reload below then re-renders the authoritative state).
+    const card = btn.closest(".thread");
+    if (card) {
+      const slot = card.querySelector(".threadstatus");
+      if (slot) slot.innerHTML = voteChip(action, days) || "";
+      if (action === "done" || action === "stop" || action === "snooze") card.classList.add("dim");
+      card.querySelectorAll(".act").forEach(b => { b.disabled = true; });
     }
-    showToast(action + " applied to #" + id + " (" + profile + ")", false);
+    showToast(action + " applied to thread #" + id + " (" + profile + ")", false);
     await load();
   } catch (err) {
     showToast("Action failed: " + err.message, true);
