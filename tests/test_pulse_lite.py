@@ -167,7 +167,7 @@ class PulseLiteTestCase(unittest.TestCase):
 
     def gate(self, decision=None, now_dt=None):
         fake = FakeAux(decision or {
-            "send": True, "score": 8, "chosen_index": 0,
+            "send": True, "score": 8, "chosen_index": 0, "why_now": "natural_moment",
             "reason": "ok", "message": "A natural check-in message.",
         })
         fake.install()
@@ -252,6 +252,7 @@ class TestJevGate(unittest.TestCase):
                     "score": 1,
                     "chosen_index": -1,
                     "reason": "No candidate cleared the JEV send threshold.",
+                    "why_now": "none",
                     "message": "",
                 })
                 self.assertEqual(self.prompts, [])
@@ -279,10 +280,11 @@ class TestGateFailures(PulseLiteTestCase):
     def test_invalid_decisions_keep_scheduled_delivery_silent(self):
         self.insert_move(situation="The user is booking a flight.")
         host.set_home("test")
-        allowed = {"send": True, "score": 8, "chosen_index": 0,
+        allowed = {"send": True, "score": 8, "chosen_index": 0, "why_now": "natural_moment",
                    "reason": "timely", "message": "Did you book the flight?"}
         for invalid in ({"send": "false"}, {"score": "bad"}, {"score": 11},
-                        {"chosen_index": 1}, {"message": ["text"]}):
+                        {"chosen_index": 1}, {"message": ["text"]},
+                        {"why_now": "because"}, {"why_now": None}):
             with self.subTest(invalid=invalid):
                 FakeAux({**allowed, **invalid}).install()
                 inject = Mock(return_value=True)
@@ -1470,7 +1472,7 @@ class TestTickLedgerObservability(PulseLiteTestCase):
             self.assertEqual(fake_writer.calls, [])
 
             FakeAux({
-                "send": False, "score": 1, "chosen_index": -1,
+                "send": False, "score": 1, "chosen_index": -1, "why_now": "none",
                 "reason": "suppressed by feedback", "message": "",
             }).install()
             combined_silent = gate.choose_and_compose(
@@ -1521,7 +1523,7 @@ class TestTickLedgerObservability(PulseLiteTestCase):
 
     def test_combined_gate_uses_parameterized_prompt_and_threshold(self):
         fake = FakeAux({
-            "send": True, "score": 6, "chosen_index": 0,
+            "send": True, "score": 6, "chosen_index": 0, "why_now": "natural_moment",
             "reason": "warm enough at this threshold",
             "message": "A natural check-in message.",
         })

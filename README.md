@@ -132,6 +132,8 @@ hermes pulse-lite funnel --hours 72 --json
 
 `funnel` aggregates the window: totals by status, silence breakdowns by detail/reason for `empty`/`quiet`/`capped`/`gated_silent` outcomes, gate-score summary (count/min/max/last/histogram), delivered/pushed/not_live totals, and the 20 most recent events.
 
+It also reports `responses`: how many messages delivered into the home chat the user replied to within 12 hours (`engaged`), left unanswered (`ignored`) or still has time to answer (`pending`), with the reply rate split by move kind and by the gate's `why_now`. The same outcomes, summed up by kind as a response profile, steer the planner and the gate. `status` shows the last seven days.
+
 ### Local signal sources
 
 Host-specific context (a saved-places export, a reading list, a project tracker) plugs in without patching the plugin: put a `local_signals.py` next to the deployed `__init__.py` that defines

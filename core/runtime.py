@@ -6,6 +6,7 @@ settings and delivery adapters through here, so each is built one way.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Dict, Optional
 
 from . import host, paths, scan_queue, signals, store, threads
@@ -44,7 +45,8 @@ def calling_session_key() -> str:
 
 
 def status() -> Dict[str, Any]:
-    """Counts plus delivery diagnostics (injection permission, push config)."""
+    """Counts, last week's replies to sent messages, and delivery diagnostics
+    (injection permission, push config)."""
     permission = host.effective_injection_allowed(CTX) if CTX is not None else None
     diagnostics = {
         "injection_allowed": host.injection_allowed() if permission is None else permission,
@@ -54,10 +56,12 @@ def status() -> Dict[str, Any]:
     try:
         with store.opened() as conn:
             return {**scan_queue.counts(conn), **threads.counts(conn),
-                    "home": host.home_info(conn), **diagnostics}
+                    "home": host.home_info(conn),
+                    "responses_7d": threads.outcome_summary(conn, time.time() - 7 * 86400),
+                    **diagnostics}
     except Exception:  # noqa: BLE001
         return {"dirty": 0, "scans": 0, "active_threads": 0, "dormant_threads": 0,
-                "planned_moves": 0, "home": None, **diagnostics}
+                "planned_moves": 0, "home": None, "responses_7d": None, **diagnostics}
 
 
 def on_session_end(session_id: str = "", platform: str = "", **_context: Any) -> None:

@@ -486,7 +486,7 @@ class TestGateOverMoves(ThreadsTestCase):
     def test_signals_are_context_and_the_chosen_move_is_returned(self):
         thread_id = self.thread("Training for a half marathon.")
         move_id = self.move(thread_id, "check_in")
-        decision = {"send": True, "score": 8, "chosen_index": 0, "reason": "race is close",
+        decision = {"send": True, "score": 8, "chosen_index": 0, "why_now": "natural_moment", "reason": "race is close",
                     "message": "How did the long run go this weekend?"}
         memories = [{"signal_key": "mnemosyne:1", "date": "2026-11-01", "text": "Prefers mornings"}]
         with FakeLLM(reply(decision)) as llm, \

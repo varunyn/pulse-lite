@@ -8,6 +8,11 @@ every plan; a sent move is history and is never rewritten.
 
 Plans arrive here already validated (`planner` parses model replies into
 `ThreadUpdate`s), so this module only stores them and answers queries.
+
+A move sent into the home chat is later judged by whether the user replied
+there within `RESPONSE_WINDOW_HOURS` (`resolve_outcomes`); the outcomes feed
+the re-plan (each sent move carries its outcome) and, summed up by kind, the
+response profile that the planner and the gate both read.
 """
 from __future__ import annotations
 
@@ -17,7 +22,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import clock, store
+from . import clock, hermes_state, store
 
 KINDS = ("ask", "offer", "check_in", "remind")
 STATUSES = ("active", "dormant", "closed")
@@ -30,6 +35,8 @@ DEFAULT_REVIEW_DAYS = 7
 DEFAULT_MOVE_DAYS = 7
 POST_SEND_REVIEW_HOURS = 12
 HISTORY_MOVES = 5
+RESPONSE_WINDOW_HOURS = 12
+PROFILE_MOVES = 50
 
 _THREAD_COLUMNS = ("id", "situation", "known", "unknown", "horizon", "review_at", "status",
                    "closed_reason", "snooze_until", "created_at", "updated_at", "touched_at",
@@ -285,14 +292,83 @@ def postpone_review(conn: sqlite3.Connection, thread_ids: List[int], until: floa
     conn.executemany("UPDATE threads SET review_at=? WHERE id=?", [(until, t) for t in thread_ids])
 
 
-def mark_sent(conn: sqlite3.Connection, move_id: int, *, now: float) -> None:
+def mark_sent(conn: sqlite3.Connection, move_id: int, *, now: float, session_key: str = "") -> None:
     """Record a sent move (the thread rests for the rest of the day). The thread is
-    reviewed again soon, so the planner reconsiders what comes next."""
-    row = conn.execute("UPDATE moves SET state='sent', sent_at=? WHERE id=? AND state='planned'"
-                       " RETURNING thread_id", (now, move_id)).fetchone()
+    reviewed again soon, so the planner reconsiders what comes next.
+
+    *session_key* is the home chat a delivered move landed in, where the
+    user's reply is looked for; a move sent elsewhere (push, Bot Chat) passes
+    none and is never judged."""
+    row = conn.execute("UPDATE moves SET state='sent', sent_at=?, session_key=?"
+                       " WHERE id=? AND state='planned' RETURNING thread_id",
+                       (now, session_key, move_id)).fetchone()
     if row:
         conn.execute("UPDATE threads SET last_nudged_at=?, review_at=min(review_at, ?) WHERE id=?",
                      (now, now + POST_SEND_REVIEW_HOURS * 3600, row[0]))
+
+
+def resolve_outcomes(conn: sqlite3.Connection, now: float) -> int:
+    """Judge home-chat moves still awaiting a reply; returns how many were decided.
+
+    A genuine user turn in the home chat within the window makes the move
+    `engaged` as soon as it exists; a window that closed without one makes it
+    `ignored`, but only when Hermes' store was readable (otherwise the move
+    waits for a later tick rather than being judged blind).
+    """
+    window = RESPONSE_WINDOW_HOURS * 3600
+    decided = 0
+    for move_id, sent_at, session_key in conn.execute(
+            "SELECT id, sent_at, session_key FROM moves"
+            " WHERE state='sent' AND outcome='' AND session_key != '' ORDER BY sent_at").fetchall():
+        replied_at, readable = hermes_state.first_reply(session_key, after=sent_at,
+                                                        until=sent_at + window)
+        if replied_at is not None:
+            conn.execute("UPDATE moves SET outcome='engaged', replied_at=? WHERE id=?",
+                         (replied_at, move_id))
+        elif readable and now >= sent_at + window:
+            conn.execute("UPDATE moves SET outcome='ignored' WHERE id=?", (move_id,))
+        else:
+            continue
+        decided += 1
+    return decided
+
+
+def response_profile(conn: sqlite3.Connection) -> str:
+    """How the user has answered recent moves, by kind, e.g.
+    'ask: replied 4 of 6; check_in: replied 0 of 2' ('none yet' before any)."""
+    counts: Dict[str, List[int]] = {}
+    for kind, outcome in conn.execute(
+            "SELECT kind, outcome FROM moves WHERE outcome != '' ORDER BY sent_at DESC LIMIT ?",
+            (PROFILE_MOVES,)):
+        tally = counts.setdefault(kind, [0, 0])
+        tally[0] += outcome == "engaged"
+        tally[1] += 1
+    if not counts:
+        return "none yet"
+    return "; ".join(f"{kind}: replied {engaged} of {total}"
+                     for kind, (engaged, total) in sorted(counts.items()))
+
+
+def outcome_summary(conn: sqlite3.Connection, since: float) -> Dict[str, Any]:
+    """Replies to home-chat moves sent since *since*: totals, the reply rate
+    over judged moves (None before any), and splits by move kind and by the
+    gate's `why_now` for the send."""
+    out: Dict[str, Any] = {"window_hours": RESPONSE_WINDOW_HOURS, "engaged": 0, "ignored": 0,
+                           "pending": 0, "rate": None, "by_kind": {}, "by_why_now": {}}
+    for kind, outcome, why_now in conn.execute(
+            "SELECT m.kind, m.outcome, COALESCE(MAX(e.why_now), '') FROM moves m"
+            " LEFT JOIN tick_events e ON e.move_id = m.id AND e.status = 'delivered'"
+            " WHERE m.state='sent' AND m.session_key != '' AND m.sent_at >= ?"
+            " GROUP BY m.id", (since,)):
+        key = outcome if outcome in ("engaged", "ignored") else "pending"
+        out[key] += 1
+        for split, value in (("by_kind", kind), ("by_why_now", why_now or "(unknown)")):
+            bucket = out[split].setdefault(value, {"engaged": 0, "ignored": 0, "pending": 0})
+            bucket[key] += 1
+    judged = out["engaged"] + out["ignored"]
+    if judged:
+        out["rate"] = round(out["engaged"] / judged, 3)
+    return out
 
 
 def sweep(conn: sqlite3.Connection, now: float) -> None:

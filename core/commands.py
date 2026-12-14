@@ -136,9 +136,12 @@ def _cmd_status() -> str:
     if info.get("push_configured") is False:
         warnings.append("mobile push NOT configured for this profile (pair the Hermes app)")
     suffix = f"\nPulse-lite warning: {'; '.join(warnings)}." if warnings else ""
+    responses = info.get("responses_7d") or {}
+    judged = responses.get("engaged", 0) + responses.get("ignored", 0)
+    replies = f" You replied to {responses['engaged']} of {judged} this week." if judged else ""
     return (f"Pulse-lite: {info['dirty']} sessions waiting, {info['scans']} scanned, "
             f"{info['active_threads']} active threads ({info['planned_moves']} planned moves), "
-            f"home {home}.{suffix}")
+            f"home {home}.{replies}{suffix}")
 
 
 def slash(raw_args: str = "") -> str:

@@ -1,8 +1,9 @@
 """Read-only queries against Hermes' own session store (`<home>/state.db`).
 
-Only the home-chat injection check lives here: it needs every session of a
-gateway `session_key`, which Hermes' public storage interface does not offer
-(`transcripts` reads sessions through that interface)."""
+Only the home-chat queries live here (verifying an injection, finding the
+user's reply to one): they need every session of a gateway `session_key`,
+which Hermes' public storage interface does not offer (`transcripts` reads
+sessions through that interface)."""
 from __future__ import annotations
 
 import sqlite3
@@ -92,3 +93,37 @@ def find_injected_row(
             "session_key": session_key,
         }, True
     return None, True
+
+
+def first_reply(session_key: str, *, after: float, until: float) -> Tuple[Optional[float], bool]:
+    """When the user first typed into *session_key*'s sessions in (after,
+    until], and whether the store was readable.
+
+    Only genuine user turns count. Rows Hermes marks with a `display_kind`
+    (plugin notifications such as pulse-lite's own nudge, finished processes
+    or delegations, model switches) are system-authored, except `steer`, which
+    the user typed mid-turn; so are rows carrying a gateway admission
+    identity (a JSON-list `platform_message_id`). A store without message
+    timestamps cannot answer and reports unreadable.
+    """
+    if not session_key:
+        return None, False
+    try:
+        with read_only() as db:
+            cols = {r[1] for r in db.execute("PRAGMA table_info(messages)").fetchall()}
+            if "timestamp" not in cols:
+                return None, False
+            genuine = ""
+            if "display_kind" in cols:
+                genuine += " AND (m.display_kind IS NULL OR m.display_kind = 'steer')"
+            if "platform_message_id" in cols:
+                genuine += " AND (m.platform_message_id IS NULL OR m.platform_message_id NOT LIKE '[%')"
+            row = db.execute(
+                "SELECT MIN(m.timestamp) FROM messages m JOIN sessions s ON s.id = m.session_id"
+                " WHERE s.session_key = ? AND m.role = 'user'"
+                " AND m.timestamp > ? AND m.timestamp <= ?" + genuine,
+                (session_key, after, until),
+            ).fetchone()
+    except Exception:  # noqa: BLE001
+        return None, False
+    return (float(row[0]) if row and row[0] is not None else None), True

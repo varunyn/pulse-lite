@@ -9,7 +9,7 @@ import logging
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
-from . import clock, store
+from . import clock, store, threads
 
 logger = logging.getLogger(__name__)
 
@@ -82,8 +82,8 @@ def record_event(result: Dict[str, Any], *, source: str = "tick") -> None:
             conn.execute(
                 "INSERT INTO tick_events(ts, day, source, status, detail, score,"
                 " reason, scanned_count, items_found, candidate_count,"
-                " channel, message, candidate, thread_id, move_id, replanned)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " channel, message, candidate, thread_id, move_id, replanned, why_now)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     time.time(), clock.day_key(clock.now()), str(source or "tick"),
                     str(result.get("status") or ""),
@@ -98,6 +98,7 @@ def record_event(result: Dict[str, Any], *, source: str = "tick") -> None:
                     _number(result.get("thread_id"), int, None),
                     _number(result.get("move_id"), int, None),
                     _threads_changed([replanned]),
+                    str(result.get("why_now") or "")[:30],
                 ),
             )
     except Exception:  # noqa: BLE001 - observability must never break a tick
@@ -186,7 +187,7 @@ def summarize(events: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
 # column predates threads).
 EVENT_COLUMNS = ("id", "ts", "day", "source", "status", "detail", "score", "reason",
                  "scanned_count", "items_found", "candidate_count", "channel",
-                 "message", "candidate", "thread_id", "move_id", "replanned")
+                 "message", "candidate", "thread_id", "move_id", "replanned", "why_now")
 
 
 def event_view(event: Dict[str, Any]) -> Dict[str, Any]:
@@ -208,7 +209,7 @@ def funnel(hours: int = 24) -> Dict[str, Any]:
     since = until - window * 3600
     summary = new_summary()
     out: Dict[str, Any] = {"window_hours": window, "since": since, "until": until,
-                           "feedback_by_verdict": {}, "recent_events": []}
+                           "feedback_by_verdict": {}, "recent_events": [], "responses": None}
     try:
         with store.opened() as conn:
             rows = conn.execute(
@@ -218,6 +219,7 @@ def funnel(hours: int = 24) -> Dict[str, Any]:
             out["feedback_by_verdict"] = dict(conn.execute(
                 "SELECT verdict, COUNT(*) FROM tick_feedback WHERE created_at >= ?"
                 " GROUP BY verdict", (since,)).fetchall())
+            out["responses"] = threads.outcome_summary(conn, since)
     except Exception:  # noqa: BLE001 - diagnostics must never break callers
         logger.warning("pulse-lite: funnel query failed", exc_info=True)
         rows = []
