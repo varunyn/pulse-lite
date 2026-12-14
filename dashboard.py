@@ -41,6 +41,9 @@ EVENTS_WINDOWS = (24, 24 * 7, 24 * 30)
 RECENT_EVENTS = 120
 OPEN_THREADS = 100
 SENT_MOVES = 5
+CLOSED_THREADS = 20
+FEED_DAYS = 14
+FEED_ITEMS = 60
 MAX_BODY = 16384
 
 
@@ -230,6 +233,51 @@ def _threads(db: _Reader, out: dict) -> None:
             "situation")} if due else None
 
 
+def _closed_threads(db: _Reader, out: dict) -> None:
+    """The most recently closed threads (the Goals tab's "cleared" list)."""
+    if not db.has("threads"):
+        return
+    out["closed_threads"] = [
+        {"id": tid, "situation": situation, "known": json.loads(known or "[]"),
+         "closed_reason": reason or "", "closed_at": closed_at}
+        for tid, situation, known, reason, closed_at in db.rows(
+            "SELECT id, situation, known, closed_reason, updated_at FROM threads"
+            " WHERE status = 'closed' ORDER BY updated_at DESC, id DESC LIMIT ?",
+            (CLOSED_THREADS,))]
+
+
+def _feed(db: _Reader, out: dict) -> None:
+    """Messages that reached the user in the last FEED_DAYS, newest first.
+
+    Only events whose thread still exists: a deleted chat's threads are
+    forgotten, and so is what was said about them.
+    """
+    if not db.has("tick_events") or not db.has("threads") or any(
+            db.column("tick_events", c, "") != c for c in ("thread_id", "message")):
+        return
+    since = time.time() - FEED_DAYS * 86400
+    move_join = db.has("moves") and db.column("tick_events", "move_id", "") == "move_id"
+    why_now = db.column("tick_events", "why_now", "''")
+    rows = db.rows(
+        f"SELECT e.id, e.ts, e.status, e.channel, e.message, e.thread_id, {why_now},"
+        + (" m.kind, m.outcome" if move_join else " '', ''")
+        + " FROM tick_events e JOIN threads t ON t.id = e.thread_id"
+        + (" LEFT JOIN moves m ON m.id = e.move_id" if move_join else "")
+        + " WHERE e.ts >= ? AND e.message != '' ORDER BY e.ts DESC, e.id DESC LIMIT ?",
+        (since, FEED_ITEMS * 4))
+    feed = []
+    for eid, ts, status, channel, message, tid, why, kind, outcome in rows:
+        state = ledger.delivery_state(status, channel)
+        if state not in ("confirmed", "fallback_handoff"):
+            continue
+        feed.append({"id": eid, "ts": ts, "channel": channel or "", "delivery_state": state,
+                     "message": message, "thread_id": tid, "why_now": why or "",
+                     "kind": kind or "", "outcome": outcome or ""})
+        if len(feed) >= FEED_ITEMS:
+            break
+    out["feed"] = feed
+
+
 def _pacing(db: _Reader, out: dict, settings: Any) -> None:
     if db.has("nudges"):
         out["nudges_recent"] = [{"day": d, "count": c} for d, c in db.rows(
@@ -375,7 +423,7 @@ def profile_data(name: str, db_path: Path, hours: int) -> dict:
         "home_set": False, "home_set_at": None,
         "threads_by_status": {}, "moves_by_kind": {}, "threads": [], "due_moves": 0,
         "next_move": None, "nudges_recent": [], "jitter_today": None, "today": None,
-        "home_key": "", "home_chat": None,
+        "home_key": "", "home_chat": None, "closed_threads": [], "feed": [],
         "events": {"window_hours": hours, "total": 0, "recent": []},
     }
     profile_home = db_path.parent.parent
@@ -389,6 +437,8 @@ def profile_data(name: str, db_path: Path, hours: int) -> dict:
         if db.has("dirty"):
             queued_ids = [r[0] for r in db.rows("SELECT session_id FROM dirty")]
         _threads(db, out)
+        _closed_threads(db, out)
+        _feed(db, out)
         _pacing(db, out, settings)
         out["events"] = _events(db, hours)
     except sqlite3.Error as exc:  # a broken or partial db must not kill the page

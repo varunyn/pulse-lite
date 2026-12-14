@@ -119,6 +119,35 @@ class DashboardActionTests(_PluginFixture, unittest.TestCase):
         self.assertEqual(self._feedback(), [("done", thread_id)])
         self.assertEqual(dashboard.profile_data("testp", self.db, 24)["threads"], [])
 
+    def test_goals_and_feed_read_model(self):
+        """Closed threads list the cleared goals; the feed keeps only messages
+        that reached the user about a thread that still exists, newest first."""
+        open_id = self._insert_thread("Planning a trip to Japan")
+        closed_id = self._insert_thread("Fixing the bike")
+        dashboard.execute_action(self.home, "testp", "done", thread_id=closed_id)
+        record = self.ledger.record_event
+        record({"status": "delivered", "channel": "home", "message": "How is Japan going?",
+                "thread_id": open_id})
+        record({"status": "pushed", "channel": "push", "message": "Bike all set?",
+                "thread_id": closed_id})
+        record({"status": "not_live", "channel": "fallback", "message": "Handed off",
+                "thread_id": open_id})
+        for unsent in ({"status": "not_live", "message": "never sent", "thread_id": open_id},
+                       {"status": "empty", "message": "", "thread_id": open_id},
+                       {"status": "delivered", "channel": "home", "message": "forgotten chat",
+                        "thread_id": 9999}):
+            record(unsent)
+
+        data = dashboard.profile_data("testp", self.db, 24)
+        self.assertEqual([(c["id"], c["situation"], c["closed_reason"]) for c in data["closed_threads"]],
+                         [(closed_id, "Fixing the bike", "user marked done")])
+        self.assertEqual(data["closed_threads"][0]["known"], ["wants to go in spring"])
+        self.assertEqual(
+            [(f["message"], f["thread_id"], f["delivery_state"], f["channel"]) for f in data["feed"]],
+            [("Handed off", open_id, "fallback_handoff", "fallback"),
+             ("Bike all set?", closed_id, "confirmed", "push"),
+             ("How is Japan going?", open_id, "confirmed", "home")])
+
     def test_stop_closes_thread_as_declined(self):
         thread_id = self._insert_thread()
         result = dashboard.execute_action(self.home, "testp", "stop", thread_id=str(thread_id))
@@ -827,6 +856,10 @@ class DashboardHTTPAndLedgerTests(_PluginFixture, unittest.TestCase):
         html = dashboard.render_page().decode("utf-8")
         for needle in (
             'role="tablist"',
+            '["goals", "Goals"',
+            '["feed", "Feed"',
+            "renderGoalsTab",
+            "renderFeedTab",
             "Overview",
             '["threads", "Threads"',
             "Recent activity",

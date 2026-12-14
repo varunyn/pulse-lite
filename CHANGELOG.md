@@ -8,6 +8,12 @@ from `v0.5.1` on are git tags; the intermediate `0.2.1`–`0.3.3` versions and
 `0.5.0` were deployment milestones of the same codebase and are listed here so the history stays in one place. Releases
 are published automatically from this file (see README, "Releasing").
 
+## [Unreleased]
+
+### Added
+- Dashboard **Goals** tab (now the default): each active thread as a card with its horizon countdown, a checklist of open unknowns (☐) and settled facts (☑), and its next planned move; resting goals and recently cleared ones below.
+- Dashboard **Feed** tab: what is coming up, then the messages that reached the user in the last 14 days and the goals that were cleared, newest first. Messages about threads that no longer exist (deleted chats) are left out.
+
 ## [0.5.1] - 2026-12-14
 
 Pulse-lite now learns from how the user answers, and the gate must say why a
