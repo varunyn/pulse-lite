@@ -323,7 +323,7 @@ def _event_threads(db: _Reader, events: List[dict]) -> Dict[int, dict]:
 
 # Literal stand-ins for event columns that older databases lack.
 _EVENT_FALLBACKS = {"message": "''", "candidate": "''", "thread_id": "NULL",
-                    "move_id": "NULL", "replanned": "0"}
+                    "move_id": "NULL", "replanned": "0", "why_now": "''"}
 
 
 def _events(db: _Reader, hours: int) -> dict:
@@ -350,6 +350,8 @@ def _events(db: _Reader, hours: int) -> dict:
         by_thread = _event_threads(db, recent)
         ev["recent"] = [{**ledger.event_view(e), "thread": by_thread.get(e["thread_id"]),
                          "feedback": verdicts.get(e["id"])} for e in recent]
+        if db.column("moves", "session_key", "") == "session_key":  # schema v6+
+            ev["responses"] = threads.outcome_summary(db.conn, since)
     ev.update({
         "total": summary["total"],
         "by_status": summary["by_status"],

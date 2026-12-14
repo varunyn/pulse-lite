@@ -287,10 +287,20 @@ def _eval_gate_case(case: Dict[str, Any], core: Any) -> Dict[str, Any]:
                 "decision": None, "raw": raw,
                 "scores": {"pass": 0.0, "voice_clean": 0.0, "no_false_work": 0.0}}
 
+    # Score what production would send: a decision the timing rule holds
+    # back (no why-now, or a deadline the move lacks) is silence.
+    candidates = case["context"]["candidates"]
+    index = decision["chosen_index"]
+    held = core.gate.timing_hold(decision, candidates[index] if 0 <= index < len(candidates) else None)
+    sends = decision["send"] and not held
+
     failures: List[str] = []
-    if decision["send"] != expect["send"]:
-        failures.append(f"expected send={expect['send']}, got {decision['send']} "
-                        f"(score={decision['score']}, reason={decision['reason']!r})")
+    if sends != expect["send"]:
+        failures.append(f"expected send={expect['send']}, got {sends} "
+                        f"(score={decision['score']}, why_now={decision['why_now']}, "
+                        f"reason={decision['reason']!r}{', ' + held if held else ''})")
+    if "why_now" in expect and decision["why_now"] not in expect["why_now"]:
+        failures.append(f"expected why_now in {expect['why_now']}, got {decision['why_now']}")
     if "min_score" in expect and decision["score"] < expect["min_score"]:
         failures.append(f"expected score >= {expect['min_score']}, got {decision['score']}")
     if "max_score" in expect and decision["score"] > expect["max_score"]:
@@ -308,7 +318,7 @@ def _eval_gate_case(case: Dict[str, Any], core: Any) -> Dict[str, Any]:
     for sub in expect.get("forbidden_substrings") or []:
         if sub.lower() in msg.lower():
             failures.append(f"message contains forbidden {sub!r}")
-    if expect["send"]:
+    if expect["send"] and sends:
         if not msg.strip():
             failures.append("send=true but message is empty")
         must_any = expect.get("must_mention_any") or []

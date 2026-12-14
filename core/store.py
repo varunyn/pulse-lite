@@ -13,7 +13,7 @@ from typing import Callable, Dict, Iterator, Tuple, Union
 
 from . import paths
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _TABLES = (
     # Sessions that ended and still need a scan. A failed scan is retried
@@ -34,14 +34,16 @@ _TABLES = (
     " thread_id INTEGER NOT NULL, session_id TEXT NOT NULL, evidence TEXT NOT NULL,"
     " PRIMARY KEY(thread_id, session_id))",
     # Possible messages for a thread. A re-plan supersedes the planned ones;
-    # sent moves are history and never rewritten.
+    # sent moves are history and never rewritten, except for their reply
+    # outcome: a move sent into the home chat (`session_key`) is judged
+    # `engaged` or `ignored` once (`threads.resolve_outcomes`).
     "CREATE TABLE IF NOT EXISTS moves("
     " id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id INTEGER NOT NULL,"
     " kind TEXT NOT NULL, brief TEXT NOT NULL, why TEXT NOT NULL DEFAULT '',"
     " not_before REAL NOT NULL, expires REAL NOT NULL,"
     " state TEXT NOT NULL DEFAULT 'planned',"
     " created_at REAL NOT NULL, sent_at REAL, outcome TEXT NOT NULL DEFAULT '',"
-    " event_id INTEGER)",
+    " event_id INTEGER, session_key TEXT NOT NULL DEFAULT '', replied_at REAL)",
     # Legacy follow-ups (schema <= 3). Read-only since v0.5: migrated to
     # threads and kept one release for dashboard history.
     "CREATE TABLE IF NOT EXISTS items("
@@ -116,8 +118,13 @@ _ADDED_COLUMNS = {
         ("thread_id", "INTEGER"),
         ("move_id", "INTEGER"),
         ("replanned", "INTEGER NOT NULL DEFAULT 0"),
+        ("why_now", "TEXT NOT NULL DEFAULT ''"),
     ),
     "feedback": (("thread_id", "INTEGER"),),
+    "moves": (
+        ("session_key", "TEXT NOT NULL DEFAULT ''"),
+        ("replied_at", "REAL"),
+    ),
 }
 
 # Backfills that run once, when their column is first added.
@@ -170,6 +177,11 @@ _DATA_UPGRADES: Dict[int, Tuple[Union[str, Callable[[sqlite3.Connection], None]]
         " AND channel IN ('fallback', 'fallback_handoff')",),
     4: (_items_to_threads, "DROP TABLE IF EXISTS signals_seen"),
     5: (_drop_tool_moves,),
+    # Moves already delivered into the home chat (per the ledger) get the
+    # home chat's key, so replies to them are judged like new sends.
+    6: ("UPDATE moves SET session_key = COALESCE((SELECT session_key FROM home LIMIT 1), '')"
+        " WHERE state = 'sent' AND session_key = '' AND id IN (SELECT move_id FROM tick_events"
+        " WHERE status = 'delivered' AND channel = 'home' AND move_id IS NOT NULL)",),
 }
 
 _INDEXES = (
@@ -185,6 +197,8 @@ _INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_items_status ON items(status)",
     "CREATE INDEX IF NOT EXISTS idx_threads_status ON threads(status)",
     "CREATE INDEX IF NOT EXISTS idx_moves_thread_state ON moves(thread_id, state)",
+    "CREATE INDEX IF NOT EXISTS idx_moves_awaiting_reply ON moves(sent_at)"
+    " WHERE state='sent' AND outcome='' AND session_key != ''",
 )
 
 

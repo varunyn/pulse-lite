@@ -1,5 +1,5 @@
 name: pulse-lite
-version: 0.5.0
+version: 0.5.1
 description: "Pulse-lite: proactive, memory-grounded check-ins. A planner keeps the user's ongoing situations (threads) and their possible next messages (ask, offer, check-in, remind) current from ended sessions; a cheap decision gate sends at most five natural messages per day (never 22:00-07:00), one thread at a time, with memories (Hermes native, Hindsight or Mnemosyne) and Vault signals as supporting context."
 author: daily
 license: MIT

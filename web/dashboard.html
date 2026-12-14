@@ -483,6 +483,14 @@ function filterActivity(events, f) {
   });
 }
 
+function responsesLabel(r) {
+  // Messages sent into the home chat that the user answered within the window.
+  if (!r) return "—";
+  const judged = (r.engaged || 0) + (r.ignored || 0);
+  const pending = r.pending ? ` (${r.pending} waiting)` : "";
+  if (!judged) return (r.pending ? "Waiting for replies" : "No messages yet") + pending;
+  return `${r.engaged} of ${judged} messages (${Math.round((r.rate || 0) * 100)}%)` + pending;
+}
 function renderOverview(p) {
   const ev = p.events || {};
   const openCount = openThreads(p);
@@ -498,6 +506,7 @@ function renderOverview(p) {
     ["Planned moves", plannedCount(p) + (p.due_moves ? " · " + p.due_moves + " due now" : "")],
     ["Chats read so far", p.scans_total ?? 0],
     ["Home chat", homeChatState(p).short],
+    ["Replied to", responsesLabel(ev.responses)],
   ].map(([k, v]) => `<div class="stat"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join("");
 
   const outcomes = {};

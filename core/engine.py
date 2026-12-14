@@ -3,9 +3,10 @@
 A tick (scheduled pass):
 
 1. quiet hours → `quiet`
-2. retention and thread sweep, then scan up to `MAX_SCAN_PER_TICK` queued
-   sessions and re-plan one batch of threads past their `review_at`. Both
-   happen before any delivery gate, so neither ever backs up.
+2. upkeep (retention, thread sweep, reply outcomes of sent moves), then scan
+   up to `MAX_SCAN_PER_TICK` queued sessions and re-plan one batch of threads
+   past their `review_at`. All of it happens before any delivery gate, so
+   nothing ever backs up, and a re-plan sees the outcomes judged this tick.
 3. pacing: daily home cap → `capped`; spontaneous window → `empty`
 4. delivery precondition: no home chat → `no_home`; no injector and no Bot
    Chat fallback → `deferred` (both before spending a gate call)
@@ -77,6 +78,7 @@ def compose(settings: Settings, *, now_dt=None) -> Result:
         "reason": result.get("reason") or "",
         "candidate_count": result.get("candidate_count") or 0,
         "candidate": result.get("candidate") or "",
+        "why_now": result.get("why_now") or "",
     }
     if status == "ok":
         digest["move_id"] = result["move_id"]
@@ -99,6 +101,7 @@ def _meta(digest: Result) -> Result:
         "candidate_count": digest.get("candidate_count") or 0,
         "message": digest.get("text") or "",
         "candidate": digest.get("candidate") or "",
+        "why_now": digest.get("why_now") or "",
     }
 
 
@@ -110,11 +113,12 @@ def _held_back(digest: Result) -> Result:
 
 # ── delivery ──────────────────────────────────────────────────────────────────
 
-def _record_sent(digest: Result, *, push_back_window_at=None) -> None:
-    """Bookkeeping after a send. The message already went out, so a failure
-    here is logged and never changes the outcome."""
+def _record_sent(digest: Result, *, home: str = "", push_back_window_at=None) -> None:
+    """Bookkeeping after a send; *home* is the home chat's session key when the
+    message landed there (so the user's reply can be judged). The message
+    already went out, so a failure here is logged and never changes the outcome."""
     def op(conn):
-        threads.mark_sent(conn, digest["move_id"], now=time.time())
+        threads.mark_sent(conn, digest["move_id"], now=time.time(), session_key=home)
         if push_back_window_at is not None:
             pacing.push_back_window(conn, push_back_window_at)
     try:
@@ -131,10 +135,10 @@ def _try_push(push_send: host.PushSender, text: str) -> bool:
         return False
 
 
-def _deliver(settings: Settings, digest: Result, now_dt, inject: host.Injector,
+def _deliver(settings: Settings, digest: Result, now_dt, home: str, inject: host.Injector,
              push_send: Optional[host.PushSender]) -> Result:
-    """Home chat first; when it is not live, phone push, then the Bot Chat
-    handoff. Each channel reserves its daily slot before sending."""
+    """Home chat (session key *home*) first; when it is not live, phone push,
+    then the Bot Chat handoff. Each channel reserves its daily slot before sending."""
     day = clock.day_key(now_dt)
     cap = settings.max_nudges_per_day
     window = now_dt if settings.spontaneous_jitter else None
@@ -153,7 +157,7 @@ def _deliver(settings: Settings, digest: Result, now_dt, inject: host.Injector,
         return {"status": "deferred", "detail": host.INJECTION_UNVERIFIED_DETAIL,
                 "channel": ledger.UNVERIFIED, **meta}
     if outcome:
-        _record_sent(digest, push_back_window_at=window)
+        _record_sent(digest, home=home, push_back_window_at=window)
         return {"status": "delivered", "count": digest["count"], "channel": ledger.HOME, **meta}
     _write(lambda conn: pacing.release(conn, day))
 
@@ -222,9 +226,9 @@ def _tick(settings: Settings, inject: Optional[host.Injector],
     if clock.in_quiet_hours(now_dt):
         return {"status": "quiet", "detail": f"quiet hours ({clock.QUIET_HOURS_LABEL})"}
     try:
-        _write(lambda conn: (pacing.prune(conn, time.time()), threads.sweep(conn, time.time())))
+        _write(_upkeep)
     except StoreFailure:
-        logger.exception("pulse-lite: prune failed")
+        logger.exception("pulse-lite: upkeep failed")
     scanned = scan_queued(scan_limit, settings.transcript_chars)
     replanned = replan_due()
     planning = {"scanned": scanned, "replanned": replanned}
@@ -232,6 +236,14 @@ def _tick(settings: Settings, inject: Optional[host.Injector],
         return {**_tick_delivery(settings, now_dt, inject, push_send), **planning}
     except StoreFailure as exc:
         return {"status": "error", "detail": f"store: {exc}"[:200], **planning}
+
+
+def _upkeep(conn) -> None:
+    """Retention, the thread sweep, and judging replies to sent moves."""
+    now = time.time()
+    pacing.prune(conn, now)
+    threads.sweep(conn, now)
+    threads.resolve_outcomes(conn, now)
 
 
 def replan_due() -> Optional[Result]:
@@ -248,7 +260,8 @@ def _tick_delivery(settings: Settings, now_dt, inject: Optional[host.Injector],
     hold = _pacing_hold(settings, now_dt)
     if hold:
         return hold
-    if not host.get_home():
+    home = host.get_home()
+    if not home:
         return {"status": "no_home", "detail": NO_HOME_DETAIL}
     if inject is None and not settings.allow_bot_chat_fallback:
         return {"status": "deferred", "detail": "home injection unavailable"}
@@ -262,7 +275,7 @@ def _tick_delivery(settings: Settings, now_dt, inject: Optional[host.Injector],
         return _held_back(digest)
     if inject is None:  # dry run: show what would have gone out
         return {"status": "no_injector", "digest": digest["text"], **_meta(digest)}
-    return _deliver(settings, digest, now_dt, inject, push_send)
+    return _deliver(settings, digest, now_dt, home, inject, push_send)
 
 
 def tick(settings: Settings, *, inject: Optional[host.Injector] = None,
@@ -276,7 +289,8 @@ def tick(settings: Settings, *, inject: Optional[host.Injector] = None,
 # ── manual nudge ──────────────────────────────────────────────────────────────
 
 def _nudge(settings: Settings, inject: Optional[host.Injector]) -> Result:
-    if not host.get_home():
+    home = host.get_home()
+    if not home:
         return {"status": "no_home", "detail": NO_HOME_DETAIL}
     if inject is None:
         return {"status": "no_ctx", "detail": "no gateway context"}
@@ -298,7 +312,7 @@ def _nudge(settings: Settings, inject: Optional[host.Injector]) -> Result:
     if not outcome:
         return {"status": "not_live", "detail": "home chat has no live session; not delivered",
                 "digest": digest["text"], **meta}
-    _record_sent(digest)
+    _record_sent(digest, home=home)
     return {"status": "delivered", "count": digest["count"], "text": digest["text"],
             "channel": ledger.HOME, **meta}
 

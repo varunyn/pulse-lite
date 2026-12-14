@@ -7,6 +7,42 @@ and versions follow `plugin.yaml`. `v0.1.0` and `v0.2.0` are git tags; the
 intermediate `0.2.1`–`0.3.3` versions were deployment milestones of the same
 codebase and are listed here so the history stays in one place.
 
+## [0.5.1] - Unreleased
+
+Pulse-lite now learns from how the user answers, and the gate must say why a
+message cannot wait.
+
+### Added
+
+- **Reply outcomes.** A move delivered into the home chat records that chat;
+  each tick's upkeep then judges it `engaged` (the user typed a reply there
+  within 12 hours) or `ignored` (the window closed without one). Only genuine
+  user turns count: plugin notifications (including pulse-lite's own nudge),
+  finished processes and delegations, and model switches are skipped. Moves
+  sent by push or the Bot Chat handoff are never judged, and an unreadable
+  `state.db` leaves a move waiting rather than judging it blind. Outcomes are
+  judged before the tick's re-plan, which now explains what they mean.
+- **Response profile.** Replies to the last 50 judged moves, by kind (`ask:
+  replied 4 of 6`), go to the planner (scan and re-plan) and to both gates,
+  which lean toward the kinds the user answers.
+- **Engagement reporting.** `funnel` adds `responses` (engaged, ignored,
+  pending, reply rate, split by move kind and by `why_now`); `status` adds
+  `responses_7d` and the slash command says how many messages the user
+  replied to this week; the dashboard shows a "Replied to" figure.
+
+### Changed
+
+- **The gate answers "why now?".** The combined gate returns a required
+  `why_now`: `deadline` (a `remind` move or a dated horizon), `fresh_signal`,
+  `natural_moment`, or `none`. `none` holds the send back whatever the score,
+  and `deadline` is refused for a move with neither a reminder nor a dated
+  horizon. A reply without a valid `why_now` is unusable. JEV derives it from
+  the evidence it used and now rates moves that could wait as borderline.
+  Each ledger row records the `why_now`.
+- **Schema v6.** `moves` gains `session_key` and `replied_at`, `tick_events`
+  gains `why_now`. Moves already delivered into the home chat are linked to
+  it, so replies to them are judged too.
+
 ## [0.5.0] - Unreleased
 
 Pulse-lite now tracks the user's ongoing situations instead of extracted

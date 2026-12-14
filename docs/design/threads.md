@@ -1,6 +1,6 @@
 # Design: threads and moves
 
-Status: v0.5.0 implemented (threads and text moves) · v0.5.1 and v0.5.2 planned
+Status: v0.5.0 implemented (threads and text moves) · v0.5.1 implemented in part (engaged/ignored outcomes, response profile, gate `why_now`) · v0.5.2 planned
 
 ## Problem
 
@@ -341,7 +341,13 @@ an accepted `offer` runs in the user's own home-chat turn.
    before the trip". Schema v5 supersedes those moves and re-plans their
    threads.)
 2. **v0.5.1 – responses.** Move markers in the home-chat scan, outcomes,
-   response profile.
+   response profile. *Shipped:* `engaged` / `ignored` outcomes judged
+   deterministically from the home chat (a genuine user turn within
+   `RESPONSE_WINDOW_HOURS`), the response profile for planner and gate, and a
+   required `why_now` on every gate decision (`deadline`, `fresh_signal`,
+   `natural_moment`, `none`; `none` holds the send). *Still open:* move markers
+   in the home-chat scan and the planner-judged `declined` outcome, which need
+   the scan to see the user's reply next to the nudge.
 3. **v0.5.2 – tool moves (deferred).** Reintroduce `inform` with brief injection into the live home chat behind
    `tool_moves_enabled` (default `false` until it is verified on a live
    deployment).
