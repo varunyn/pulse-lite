@@ -213,7 +213,7 @@ def _pacing_hold(settings: Settings, now_dt) -> Optional[Result]:
             return {"status": "capped", "detail": f"already nudged {cap}x today ({day})"}
         if settings.spontaneous_jitter:
             target = pacing.send_window(conn, now_dt, max_nudges=cap)
-            if time.time() < target:
+            if now_dt.timestamp() < target:
                 return {"status": "empty",
                         "detail": f"waiting for spontaneous window ({clock.clock_label(target)})"}
         return None
@@ -226,7 +226,7 @@ def _tick(settings: Settings, inject: Optional[host.Injector],
     if clock.in_quiet_hours(now_dt):
         return {"status": "quiet", "detail": f"quiet hours ({clock.QUIET_HOURS_LABEL})"}
     try:
-        _write(_upkeep)
+        _write(lambda conn: _upkeep(conn, now_dt.timestamp()))
     except StoreFailure:
         logger.exception("pulse-lite: upkeep failed")
     scanned = scan_queued(scan_limit, settings.transcript_chars)
@@ -238,9 +238,10 @@ def _tick(settings: Settings, inject: Optional[host.Injector],
         return {"status": "error", "detail": f"store: {exc}"[:200], **planning}
 
 
-def _upkeep(conn) -> None:
+def _upkeep(conn, now: float) -> None:
     """Retention, the thread sweep, and judging replies to sent moves."""
-    now = time.time()
+    # One `now` per pass (clock.now()): pruning/judging must agree with the
+    # pacing clock, not the process wall clock.
     pacing.prune(conn, now)
     threads.sweep(conn, now)
     threads.resolve_outcomes(conn, now)
