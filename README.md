@@ -25,6 +25,8 @@ Every move is written from the thread alone. When a situation needs fresh outsid
 
 ## Installation
 
+Requires Hermes `>= 1.0.4` (`requires_hermes` in `plugin.yaml`).
+
 Copy the runtime files — `plugin.yaml`, `__init__.py` and the `core/` package — into your Hermes plugins folder (either root `<HERMES_HOME>/plugins/pulse-lite` or profile-specific `<HERMES_HOME>/profiles/<profile>/plugins/pulse-lite`):
 
 ```bash
@@ -81,8 +83,8 @@ Set `allow_gateway_injection: true` under `plugins.entries.pulse-lite` (required
 
 ### Memory source
 
-The gate reads up to six dormant memories (last mentioned at least three days
-ago). `memory_source: auto` (the default) follows the profile's own
+The gate reads up to six dormant memories (for dated stores, last mentioned at
+least three days ago). `memory_source: auto` (the default) follows the profile's own
 `memory.provider` in `config.yaml`. Hermes keeps the native files next to an
 external provider, so with Hindsight or Mnemosyne up to half of the memories
 come from `USER.md`/`MEMORY.md` and the rest from that store:
@@ -105,7 +107,6 @@ from every store. An unreachable store only removes this supporting context.
 Environment variables (optional):
 - `MNEMOSYNE_URL` (default `http://127.0.0.1:8765`)
 - `HERMES_VAULT_DIR` (default `/vault`, also probes `./Hermes-Vault`)
-- `HERMES_CLI` (override path to `hermes` binary for `sessions export`)
 
 ## Commands & Tools
 
@@ -114,12 +115,14 @@ Environment variables (optional):
   - `/pulselite home`: bind the current chat as the primary delivery target
   - `/pulselite threads`: list active threads and their next move
   - `/pulselite digest`: dry-run the decision gate and print what it would say (or why it stayed quiet)
-  - `/pulselite nudge-now`: compose and inject into the home chat immediately
+  - `/pulselite nudge-now` (or `nudge`): compose and inject into the home chat immediately
   - `/pulselite done <thread>`: close a thread as finished
   - `/pulselite stop <thread>`: close a thread; no more messages about it
   - `/pulselite snooze <thread> [days]`: snooze a thread (default 3 days)
   - `/pulselite liked <thread>` / `/pulselite meh <thread>`: steer future gate scoring
 - **CLI**: `hermes [-p <profile>] pulse-lite status|scan|replan|threads|home|digest|nudge-now|done|stop|tick|funnel|feedback [--json]`
+  - `snooze`, `liked` and `meh` are slash commands only.
+  - `tick` is a dry run by default: it never sends and never counts toward caps. `tick --emit` runs a real pass for script-only cron jobs and prints only the Bot Chat fallback digest (empty output means silent).
 - **Agent tools**: `pulselite_nudge`, `pulselite_tick`
 
 ### Diagnosing silent ticks (`funnel`)
@@ -175,7 +178,7 @@ Run the tests with `python3 -m unittest discover -s tests`.
 `dashboard.py` (page in `web/dashboard.html`) opens on **Goals**: each active thread as a card with its title, horizon, the planner's checklist of steps (tick or untick them there; a plan never unticks a step), open questions, and the next planned move, plus resting and recently cleared goals. **Feed** lists what is coming up and, newest first, the messages that reached the user in the last 14 days and the goals that were cleared; messages about a thread that no longer exists (a deleted chat) are left out. The other tabs show recent tick outcomes, gate scores, delivery limits, and each profile's threads with their unknowns, planned moves (and why), and sent moves. Done, Stop, Snooze, Meh, and Liked use the deployed plugin's own actions. Recent activity identifies confirmed sends and fallback handoffs. You can leave a verdict and optional note, then export labeled examples with `hermes pulse-lite feedback --json`.
 
 ```bash
-python3 dashboard.py --home ~/.hermes --port 8799   # http://127.0.0.1:8799
+python3 dashboard.py --home ~/.hermes --port 8799   # http://127.0.0.1:8799 (--host to change)
 python3 dashboard.py --snapshot dash.html           # static page, data embedded
 ```
 
@@ -194,7 +197,7 @@ PYTHONPATH=/opt/hermes HERMES_HOME=/opt/data/profiles/daily \
   python3 evals/run_evals.py --run-name my-prompt-v1
 ```
 
-Pass `--no-langfuse` for offline local runs, `--suite planner|replan|gate` to run one suite, or `--case <id>` (repeatable) for single cases.
+Pass `--no-langfuse` for offline local runs, `--suite planner|replan|gate` to run one suite, `--case <id>` (repeatable) for single cases, `--trials <n>` to repeat each case, or `--env-file <path>` to load Langfuse credentials from a profile `.env`.
 
 ## Releasing
 
