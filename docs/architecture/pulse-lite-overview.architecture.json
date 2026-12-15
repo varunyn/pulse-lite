@@ -1,0 +1,440 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "How pulse-lite works",
+    "output": "docs/architecture/pulse-lite-overview.html",
+    "quality_profile": "showcase",
+    "locale": "en",
+    "repository": {
+      "url": "https://github.com/varunyn/pulse-lite.git",
+      "provider": "github",
+      "link_mode": "web",
+      "revision": "8ef220e60f24a7f128bdf09d73b05c44bb82f6e7"
+    },
+    "legend": {
+      "entries": {
+        "external": {
+          "label": "Hermes & you (outside the plugin)"
+        },
+        "backend": {
+          "label": "pulse-lite logic"
+        },
+        "database": {
+          "label": "pulse-lite storage"
+        },
+        "cloud": {
+          "label": "Model"
+        }
+      }
+    }
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "user",
+      "type": "external",
+      "label": "You",
+      "sublabel": "chatting with Hermes",
+      "icon": "person",
+      "explanation": "Everything pulse-lite knows comes from your own Hermes chats. When a chat session ends, it becomes material for follow-ups; when pulse-lite speaks, it speaks into your home chat.",
+      "pos": [
+        81,
+        40
+      ]
+    },
+    {
+      "id": "gateway",
+      "type": "external",
+      "label": "Hermes gateway",
+      "sublabel": "session hooks · inject_message",
+      "explanation": "The host process. pulse-lite's __init__.py only registers hooks, tools, commands and the scheduler with it; the gateway calls on_session_end when a chat ends and accepts inject_message to post a nudge into the home chat.",
+      "sources": [
+        {
+          "path": "__init__.py",
+          "line": 41,
+          "end_line": 60,
+          "label": "register(ctx)"
+        }
+      ],
+      "pos": [
+        50,
+        180
+      ]
+    },
+    {
+      "id": "hooks",
+      "type": "backend",
+      "label": "Session hooks",
+      "sublabel": "runtime.on_session_end",
+      "explanation": "Cheap and synchronous: an ended session is just added to the dirty queue (cron sessions are skipped). Deleting a chat via on_session_delete forgets its queue row and any thread built only from it.",
+      "sources": [
+        {
+          "path": "core/runtime.py",
+          "line": 67,
+          "end_line": 96
+        },
+        {
+          "path": "core/scan_queue.py",
+          "line": 20,
+          "end_line": 34,
+          "label": "mark_dirty"
+        }
+      ],
+      "pos": [
+        74,
+        320
+      ]
+    },
+    {
+      "id": "scheduler",
+      "type": "backend",
+      "label": "Scheduler",
+      "sublabel": "timer thread · every 20 min",
+      "icon": "clock",
+      "explanation": "One stoppable daemon thread inside the gateway. It runs a tick every scheduler_interval_minutes (default 20) with no outer agent turn, so a quiet tick costs zero tokens.",
+      "sources": [
+        {
+          "path": "core/scheduler.py",
+          "line": 41,
+          "end_line": 81
+        },
+        {
+          "path": "core/scheduler.py",
+          "line": 94,
+          "end_line": 111,
+          "label": "start"
+        }
+      ],
+      "pos": [
+        554,
+        820
+      ]
+    },
+    {
+      "id": "engine",
+      "type": "backend",
+      "label": "Tick engine",
+      "sublabel": "upkeep → plan → gate → deliver",
+      "tag": "one ledger row per tick",
+      "explanation": "One tick: stop in quiet hours; upkeep (retention, dormancy sweep, judge replies); scan up to 3 queued sessions; one batched re-plan; then check caps, send window and home chat before spending a gate call. Planning always runs even when delivery is capped.",
+      "sources": [
+        {
+          "path": "core/engine.py",
+          "line": 223,
+          "end_line": 247,
+          "label": "_tick"
+        },
+        {
+          "path": "core/engine.py",
+          "line": 259,
+          "end_line": 287,
+          "label": "_tick_delivery"
+        }
+      ],
+      "pos": [
+        545,
+        654
+      ]
+    },
+    {
+      "id": "planner",
+      "type": "backend",
+      "label": "Planner",
+      "sublabel": "1 LLM call per session",
+      "explanation": "Turns a session's new messages into threads (ongoing situations in your life) and moves (possible next messages: ask, offer, check_in, remind). Also re-plans threads whose review time has passed, in one batched call. Failed scans stay queued with backoff.",
+      "sources": [
+        {
+          "path": "core/planner.py",
+          "line": 304,
+          "end_line": 348,
+          "label": "_scan"
+        },
+        {
+          "path": "core/planner.py",
+          "line": 353,
+          "end_line": 386,
+          "label": "replan_due"
+        }
+      ],
+      "pos": [
+        570,
+        460
+      ]
+    },
+    {
+      "id": "gate",
+      "type": "backend",
+      "label": "Decision gate",
+      "sublabel": "pick one due move, score it",
+      "tag": "send only if ≥ 7/10 + why-now",
+      "explanation": "Takes the due moves (one per thread), adds your memories and notes as context, and asks the model to pick one, score it 1–10, give a why-now reason and write a 1–3 sentence message. Below min_score, or why_now = none, means silence.",
+      "sources": [
+        {
+          "path": "core/gate.py",
+          "line": 326,
+          "end_line": 397,
+          "label": "choose_and_compose"
+        },
+        {
+          "path": "core/threads.py",
+          "line": 164,
+          "end_line": 195,
+          "label": "due_moves"
+        }
+      ],
+      "pos": [
+        58,
+        654
+      ]
+    },
+    {
+      "id": "delivery",
+      "type": "backend",
+      "label": "Delivery",
+      "sublabel": "home chat → phone push → handoff",
+      "explanation": "Reserves a daily slot, injects into the home chat and waits until the row actually appears in Hermes' transcript (state.db). If the home chat is not live it falls back to phone push through Hermes' push platform (opt-in: allow_push_fallback), then a Bot Chat handoff for cron callers, else defers.",
+      "sources": [
+        {
+          "path": "core/engine.py",
+          "line": 138,
+          "end_line": 187,
+          "label": "_deliver"
+        },
+        {
+          "path": "core/host.py",
+          "line": 92,
+          "end_line": 124,
+          "label": "verified injector"
+        },
+        {
+          "path": "core/host.py",
+          "line": 143,
+          "end_line": 158,
+          "label": "push"
+        }
+      ],
+      "pos": [
+        870,
+        660
+      ]
+    },
+    {
+      "id": "db",
+      "type": "database",
+      "label": "pulse-lite.db",
+      "sublabel": "queue · threads · moves · ledger",
+      "explanation": "The plugin's own SQLite file at <home>/pulse-lite/pulse-lite.db: the dirty-session queue, threads and their moves, scan watermarks, the home chat, daily counters and the tick ledger.",
+      "sources": [
+        {
+          "path": "core/store.py",
+          "line": 18,
+          "end_line": 103,
+          "label": "schema"
+        }
+      ],
+      "pos": [
+        43,
+        460
+      ]
+    },
+    {
+      "id": "hermes_store",
+      "type": "external",
+      "label": "Hermes session store",
+      "sublabel": "transcripts · state.db (read-only)",
+      "explanation": "Hermes' own storage, never written by pulse-lite. Transcripts are read through Hermes' persistence reader; state.db is queried read-only to verify an injection landed and to find your reply to a nudge.",
+      "sources": [
+        {
+          "path": "core/transcripts.py",
+          "line": 69,
+          "end_line": 91
+        },
+        {
+          "path": "core/hermes_state.py",
+          "line": 1,
+          "end_line": 24
+        }
+      ],
+      "pos": [
+        532,
+        320
+      ],
+      "icon": "database"
+    },
+    {
+      "id": "llm",
+      "type": "cloud",
+      "label": "Auxiliary model",
+      "sublabel": "Hermes call_llm",
+      "explanation": "The host's auxiliary model. Used by the planner (one call per scanned session, one per re-plan batch) and by the gate (one call per tick that has due moves).",
+      "sources": [
+        {
+          "path": "core/llm.py",
+          "line": 7,
+          "end_line": 10
+        }
+      ],
+      "pos": [
+        316,
+        560
+      ]
+    },
+    {
+      "id": "memories",
+      "type": "external",
+      "label": "Memories & notes",
+      "sublabel": "MEMORY.md · Hindsight · Mnemosyne",
+      "explanation": "Supporting context for the gate only, never a source of candidates. memory_source picks the store (auto follows the profile's memory provider); an optional Markdown vault and a deployment-local local_signals.py can add more.",
+      "sources": [
+        {
+          "path": "core/gate.py",
+          "line": 314,
+          "end_line": 323,
+          "label": "_supporting_signals"
+        },
+        {
+          "path": "core/signals.py",
+          "line": 57,
+          "end_line": 71,
+          "label": "gather_memories"
+        }
+      ],
+      "pos": [
+        40,
+        820
+      ],
+      "icon": "database"
+    }
+  ],
+  "connections": [
+    {
+      "id": "chat",
+      "from": "user",
+      "to": "gateway",
+      "label": "chats",
+      "variant": "emphasis"
+    },
+    {
+      "id": "session-end",
+      "from": "gateway",
+      "to": "hooks",
+      "label": "on_session_end"
+    },
+    {
+      "id": "queue",
+      "from": "hooks",
+      "to": "db",
+      "label": "queue session"
+    },
+    {
+      "id": "timer",
+      "from": "scheduler",
+      "to": "engine",
+      "label": "tick",
+      "variant": "emphasis"
+    },
+    {
+      "id": "plan",
+      "from": "engine",
+      "to": "planner",
+      "label": "scan ≤3, re-plan",
+      "variant": "emphasis"
+    },
+    {
+      "id": "read-transcript",
+      "from": "planner",
+      "to": "hermes_store",
+      "label": "read transcript"
+    },
+    {
+      "id": "plan-llm",
+      "from": "planner",
+      "to": "llm",
+      "label": "plan"
+    },
+    {
+      "id": "write-threads",
+      "from": "planner",
+      "to": "db",
+      "label": "threads + moves"
+    },
+    {
+      "id": "compose",
+      "from": "engine",
+      "to": "gate",
+      "label": "compose",
+      "variant": "emphasis"
+    },
+    {
+      "id": "due",
+      "from": "gate",
+      "to": "db",
+      "label": "due moves"
+    },
+    {
+      "id": "context",
+      "from": "gate",
+      "to": "memories",
+      "label": "context"
+    },
+    {
+      "id": "gate-llm",
+      "from": "gate",
+      "to": "llm",
+      "label": "score + write"
+    },
+    {
+      "id": "send",
+      "from": "engine",
+      "to": "delivery",
+      "label": "if it clears",
+      "variant": "emphasis"
+    },
+    {
+      "id": "inject",
+      "from": "delivery",
+      "to": "gateway",
+      "label": "inject home chat",
+      "variant": "emphasis"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Two words to know",
+      "items": [
+        "Thread: an ongoing situation in your life (a trip, a goal), with what's known, unknown, steps and a horizon",
+        "Move: one possible next message for a thread: ask, offer, check_in or remind, each with a time window"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Silence is the default",
+      "items": [
+        "Quiet hours 22:00–07:00, a daily cap (5) and a spontaneous send window are checked before any gate call",
+        "No due move → no model call; most ticks send nothing",
+        "A thread rests 4 h after a message (except a newly due remind)"
+      ]
+    },
+    {
+      "dot": "violet",
+      "title": "How it learns",
+      "items": [
+        "Upkeep judges each home-chat nudge engaged or ignored from your replies within 12 h",
+        "That reply profile feeds the next planner and gate prompts; your done/stop/snooze/liked/meh votes feed the gate"
+      ]
+    },
+    {
+      "dot": "slate",
+      "title": "Other entry points",
+      "items": [
+        "/pulselite in chat (home, threads, done/stop/snooze, votes, nudge), the pulse-lite CLI and the pulselite_tick / pulselite_nudge tools run the same engine by hand",
+        "pulselite_tick in a cron prompt can hand a not_live digest to Bot Chat",
+        "dashboard.py: standalone local page over every profile's pulse-lite.db, with thread actions and tick verdicts"
+      ]
+    }
+  ]
+}

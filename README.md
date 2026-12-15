@@ -8,6 +8,10 @@ Nothing in the plugin knows about any particular topic. Trips, health goals, a j
 
 ## How it works
 
+![How pulse-lite works: ended chats are queued, a timed tick plans threads, a decision gate scores one due move, and delivery injects it into the home chat](docs/architecture/pulse-lite-overview.svg)
+
+An interactive version, [`docs/architecture/pulse-lite-overview.html`](docs/architecture/pulse-lite-overview.html), works offline: download it and open it in a browser to see each component's explanation and links to its source lines. It is generated from [`pulse-lite-overview.architecture.json`](docs/architecture/pulse-lite-overview.architecture.json) with [Archify](https://github.com/tt-a1i/archify).
+
 1. **Passive capture (`on_session_end`)**: queues ended non-cron sessions in a local SQLite database (`<HERMES_HOME>/pulse-lite/pulse-lite.db`). Deleting a chat (`on_session_delete`, reason `delete`) removes what pulse-lite learned from it: its quotes, and any thread that came only from it.
 2. **Planner (`core/planner.py`)**: reads each queued transcript in-process through Hermes' storage interface and makes one auxiliary call (`call_llm(task="compression")`) that sees the new messages and the open threads. It returns new or changed **threads**. A thread is one ongoing situation, with:
    - `title`: a short name, as the user would call it;
