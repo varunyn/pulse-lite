@@ -201,6 +201,37 @@
   .act:hover { border-color: var(--accent); }
   .act:disabled { opacity: .45; cursor: wait; }
   .act.danger:hover { border-color: var(--red); }
+  .goals { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); }
+  .goal { background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    padding: .85rem 1rem; display: flex; flex-direction: column; gap: .45rem; min-width: 0; }
+  .goal.dim { opacity: .62; }
+  .goal .situation { font-size: .95rem; }
+  .goal-when { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; font-size: .8rem; color: var(--muted); }
+  .progress { display: flex; align-items: center; gap: .55rem; font-size: .78rem; color: var(--muted); }
+  .progress .track { flex: 1; height: .4rem; }
+  .progress .fill { background: var(--green); }
+  .checklist { list-style: none; margin: 0; padding: 0; font-size: .86rem; }
+  .checklist li { display: grid; grid-template-columns: 1.3rem 1fr; gap: .1rem; padding: .12rem 0; }
+  .checklist .box { color: var(--muted); }
+  .checklist li.done { color: var(--muted); }
+  .checklist li.done .box { color: var(--green); }
+  .checklist details summary { cursor: pointer; color: var(--muted); font-size: .8rem; padding: .15rem 0; }
+  .goal-next { font-size: .84rem; border-top: 1px solid var(--line-soft); padding-top: .45rem; }
+  .goal-next .muted { font-size: .78rem; }
+  .goals-section { margin: 1.4rem 0 .6rem; font-size: .95rem; }
+  .cleared { list-style: none; margin: 0; padding: 0; font-size: .86rem; }
+  .cleared li { padding: .4rem 0; border-bottom: 1px solid var(--line-soft); }
+  .cleared li:last-child { border-bottom: 0; }
+  .cleared .tick { color: var(--green); margin-right: .35rem; }
+  .feed-day { margin: 1.1rem 0 .4rem; font-size: .8rem; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  .feed-item { background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    padding: .7rem .9rem; margin-bottom: .55rem; max-width: 80ch; }
+  .feed-item .msg { margin: .1rem 0 .35rem; }
+  .feed-item .about { color: var(--muted); font-size: .8rem; }
+  .feed-item.clear { background: transparent; border-style: dashed; }
+  .upcoming { list-style: none; margin: 0; padding: 0; font-size: .86rem; max-width: 80ch; }
+  .upcoming li { padding: .35rem 0; border-bottom: 1px solid var(--line-soft); }
+  .upcoming li:last-child { border-bottom: 0; }
   #toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: 1.2rem;
     background: var(--panel2); border: 1px solid var(--accent); color: var(--ink);
     border-radius: 10px; padding: .55rem 1rem; font-size: .85rem; display: none;
@@ -235,10 +266,11 @@ Anything that needs your attention is listed first. Press <kbd>/</kbd> to search
 <script>
 "use strict";
 const EMBEDDED = window.__PULSE_DATA__ || null;
+const TABS = ["goals", "feed", "overview", "threads", "activity"];
 let HOURS = 24, timer = null, LAST_DATA = null;
 const STATE = {
   profile: null,
-  tab: "overview",
+  tab: "goals",
   threads: { q: "", status: "all", kind: "all" },
   activity: { q: "", outcome: "all", verdict: "all", source: "all", score: "all" },
 };
@@ -248,14 +280,14 @@ function initHash() {
     const p = h.get("profile");
     const t = h.get("tab");
     if (p) STATE.profile = p;
-    if (t === "overview" || t === "threads" || t === "activity") STATE.tab = t;
+    if (TABS.includes(t)) STATE.tab = t;
   } catch (_) {}
 }
 function syncHash() {
   try {
     const h = new URLSearchParams();
     if (STATE.profile) h.set("profile", STATE.profile);
-    if (STATE.tab && STATE.tab !== "overview") h.set("tab", STATE.tab);
+    if (STATE.tab && STATE.tab !== TABS[0]) h.set("tab", STATE.tab);
     const next = h.toString() ? "#" + h.toString() : "";
     if (location.hash !== next) history.replaceState(null, "", next || location.pathname + location.search);
   } catch (_) {}
@@ -768,6 +800,133 @@ function renderThreadsTab(p) {
     `</div>`;
 }
 
+// ── Goals & Feed: the user's view of threads (goals) and what was sent ──────
+function dayStart(d) { const x = new Date(d); x.setHours(0, 0, 0, 0); return x; }
+function parseDay(s) { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || ""); return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null; }
+function daysBetween(a, b) { return Math.round((dayStart(b) - dayStart(a)) / 86400000); }
+function fmtDay(d) { return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }); }
+// "Dec 16–23 · in 2 days" from a thread horizon (a date, a date range, ongoing or none).
+function horizonLabel(h) {
+  if (!h || h === "none") return null;
+  if (h === "ongoing") return { text: "Ongoing", cls: "mute" };
+  const [a, b] = String(h).split("..").map(parseDay);
+  if (!a) return { text: h, cls: "mute" };
+  const end = b || a, today = new Date();
+  const span = b ? fmtDay(a) + " – " + fmtDay(b) : fmtDay(a);
+  const until = daysBetween(today, a), since = daysBetween(end, today);
+  if (until > 1) return { text: span + " · in " + until + " days", cls: until <= 7 ? "warn" : "info" };
+  if (until === 1) return { text: span + " · tomorrow", cls: "warn" };
+  if (since > 0) return { text: span + " · passed", cls: "mute" };
+  return { text: span + " · now", cls: "ok" };
+}
+function nextMoveLabel(m) {
+  const d = parseDay(m.not_before);
+  if (!d) return "";
+  const n = daysBetween(new Date(), d);
+  return n <= 0 ? "due now" : n === 1 ? "tomorrow" : "from " + fmtDay(d);
+}
+function checklist(open, settled) {
+  const item = (text, done) =>
+    `<li class="${done ? "done" : ""}"><span class="box" aria-hidden="true">${done ? "☑" : "☐"}</span><span>${esc(text)}</span></li>`;
+  const SHOW = 4;
+  const settledHtml = settled.length
+    ? (settled.length <= SHOW ? settled.map(k => item(k, true)).join("")
+      : settled.slice(0, SHOW - 1).map(k => item(k, true)).join("") +
+        `<li><span></span><details><summary>${settled.length - SHOW + 1} more settled</summary>` +
+        `<ul class="checklist">${settled.slice(SHOW - 1).map(k => item(k, true)).join("")}</ul></details></li>`)
+    : "";
+  return `<ul class="checklist" aria-label="Checklist">${open.map(u => item(u, false)).join("")}${settledHtml}</ul>`;
+}
+function renderGoal(p, t, actBtn) {
+  const open = t.unknown || [], settled = t.known || [];
+  const total = open.length + settled.length;
+  const pct = total ? Math.round(100 * settled.length / total) : 0;
+  const hz = horizonLabel(t.horizon);
+  const now = Date.now() / 1000;
+  const snoozed = t.snooze_until && t.snooze_until > now;
+  const when = [
+    hz ? `<span class="chip ${hz.cls}">${esc(hz.text)}</span>` : "",
+    snoozed ? `<span class="chip warn">Snoozed until ${esc(fmtTime(t.snooze_until))}</span>` : "",
+    `<span>discussed ${esc(fmtAgo(t.touched_at))}</span>`,
+  ].filter(Boolean).join("");
+  const next = (t.planned || [])[0];
+  const nextHtml = next
+    ? `<div class="goal-next"><span class="chip info">${esc(MOVE_KIND[next.kind] || next.kind)}</span> ${esc(next.brief)}` +
+      ` <span class="muted">· ${esc(nextMoveLabel(next))}</span></div>`
+    : `<div class="goal-next muted">Nothing planned — pulse-lite will look again ${t.review_at ? "on " + esc(t.review_at) : "later"}.</div>`;
+  return `<article class="goal thread${snoozed ? " dim" : ""}">` +
+    `<p class="situation">${longText(t.situation)}</p>` +
+    `<div class="goal-when">${when}</div>` +
+    (total ? `<div class="progress"><span>${settled.length} of ${total} settled</span>` +
+      `<span class="track"><span class="fill" style="width:${pct}%"></span></span></div>` : "") +
+    (total ? checklist(open, settled) : "") +
+    nextHtml +
+    `<p class="threadacts" style="margin:.1rem 0 0"><span class="threadstatus"></span>` +
+    `${actBtn("done", "Done", t.id, null, true)}${actBtn("snooze", "Snooze 3d", t.id, 3)}</p>` +
+    `</article>`;
+}
+function renderGoalsTab(p) {
+  const actBtn = (action, label, id, days, danger) =>
+    `<button class="act${danger ? " danger" : ""}"${EMBEDDED ? " disabled" : ""} data-profile="${esc(p.profile)}" ` +
+    `data-action="${action}" data-id="${id}"${days ? ` data-days="${days}"` : ""}>${label}</button>`;
+  const all = p.threads || [];
+  const active = all.filter(t => t.status === "active");
+  const resting = all.filter(t => t.status !== "active");
+  const cleared = p.closed_threads || [];
+  const intro = `<p class="muted small" style="margin:0 0 .9rem;max-width:78ch">Goals are the ongoing things pulse-lite picked up from your chats. ` +
+    `☐ is still open, ☑ is already settled; both update after each chat.</p>`;
+  const grid = active.length
+    ? `<div class="goals">${active.map(t => renderGoal(p, t, actBtn)).join("")}</div>`
+    : '<p class="empty">No active goals yet. They appear after a chat about something ongoing ends and is read.</p>';
+  const restingHtml = resting.length
+    ? `<details><summary class="goals-section">Resting (${resting.length}) — come back when you bring them up</summary>` +
+      `<div class="goals" style="margin-top:.6rem">${resting.map(t => renderGoal(p, t, actBtn)).join("")}</div></details>` : "";
+  const clearedHtml = cleared.length
+    ? `<h3 class="goals-section">Cleared</h3><ul class="cleared">` + cleared.map(c =>
+        `<li><span class="tick">✓</span>${esc(c.situation)}` +
+        `<div class="muted small">${esc(c.closed_reason || "closed")} · ${esc(fmtTime(c.closed_at))}</div></li>`).join("") + `</ul>` : "";
+  return intro + grid + restingHtml + clearedHtml;
+}
+const CHANNEL_LABEL = { home: "In Hermes chat", push: "Phone", fallback: "Bot Chat handoff",
+  fallback_handoff: "Bot Chat handoff", unverified: "Unverified" };
+function renderFeedTab(p) {
+  const byId = {};
+  for (const t of p.threads || []) byId[t.id] = t;
+  for (const c of p.closed_threads || []) byId[c.id] = c;
+  const about = id => byId[id] ? `<div class="about">About: ${esc(byId[id].situation)}</div>` : "";
+  const upcoming = (p.threads || []).filter(t => t.status === "active")
+    .flatMap(t => (t.planned || []).map(m => ({ ...m, thread_id: t.id })))
+    .sort((a, b) => String(a.not_before || "").localeCompare(String(b.not_before || "")))
+    .slice(0, 8);
+  const upcomingHtml = `<div class="panel" style="margin-bottom:1.1rem;max-width:80ch"><h3>Coming up</h3>` +
+    (upcoming.length ? `<ul class="upcoming">${upcoming.map(m =>
+      `<li><span class="chip info">${esc(MOVE_KIND[m.kind] || m.kind)}</span> ${esc(m.brief)}` +
+      ` <span class="muted small">· ${esc(nextMoveLabel(m))}</span>${about(m.thread_id)}</li>`).join("")}</ul>`
+      : '<p class="empty">Nothing planned right now.</p>') +
+    `<p class="muted small" style="margin:.5rem 0 0">Planned, not promised: the gate still decides whether each one is worth sending.</p></div>`;
+  const items = (p.feed || []).map(f => ({ ts: f.ts, html:
+      `<article class="feed-item"><p class="msg">${longText(f.message)}</p>` +
+      `<div class="goal-when">${f.kind ? `<span class="chip mute">${esc(MOVE_KIND[f.kind] || f.kind)}</span>` : ""}` +
+      `<span class="chip ${f.delivery_state === "confirmed" ? "ok" : "info"}">${esc(CHANNEL_LABEL[f.channel] || f.channel || "Sent")}</span>` +
+      (f.outcome ? `<span class="chip ${f.outcome === "engaged" ? "ok" : "mute"}">${f.outcome === "engaged" ? "You replied" : "No reply"}</span>` : "") +
+      `<span>${esc(fmtClock(f.ts))}</span></div>${about(f.thread_id)}</article>` }))
+    .concat((p.closed_threads || []).filter(c => c.closed_at && Date.now() / 1000 - c.closed_at < 14 * 86400)
+      .map(c => ({ ts: c.closed_at, html:
+        `<article class="feed-item clear"><span class="tick" style="color:var(--green)">✓</span> Cleared: ${esc(c.situation)}` +
+        `<div class="about">${esc(c.closed_reason || "closed")} · ${esc(fmtClock(c.closed_at))}</div></article>` })))
+    .sort((a, b) => b.ts - a.ts);
+  let lastDay = "", timeline = "";
+  for (const it of items) {
+    const d = new Date(it.ts * 1000);
+    const n = daysBetween(d, new Date());
+    const label = n === 0 ? "Today" : n === 1 ? "Yesterday" : d.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
+    if (label !== lastDay) { timeline += `<h3 class="feed-day">${esc(label)}</h3>`; lastDay = label; }
+    timeline += it.html;
+  }
+  return upcomingHtml + (timeline ||
+    '<p class="empty">Nothing sent in the last 14 days. Messages pulse-lite sends, and goals it clears, show up here.</p>');
+}
+
 function renderActivityRows(p) {
   const ev = p.events || {};
   const allEvents = ev.recent || [];
@@ -969,7 +1128,10 @@ function renderProfileView(data) {
 
   const h = profileHealth(p);
   const evCount = (p.events && p.events.recent ? p.events.recent.length : 0);
+  const activeGoals = (p.threads || []).filter(t => t.status === "active").length;
   const tabDefs = [
+    ["goals", "Goals", activeGoals],
+    ["feed", "Feed", (p.feed || []).length],
     ["overview", "Overview", null],
     ["threads", "Threads", h.openCount],
     ["activity", "Recent activity", evCount],
@@ -981,7 +1143,9 @@ function renderProfileView(data) {
     ).join("") + `</div>`;
 
   let bodyHtml = "";
-  if (STATE.tab === "overview") bodyHtml = renderOverview(p);
+  if (STATE.tab === "goals") bodyHtml = renderGoalsTab(p);
+  else if (STATE.tab === "feed") bodyHtml = renderFeedTab(p);
+  else if (STATE.tab === "overview") bodyHtml = renderOverview(p);
   else if (STATE.tab === "threads") bodyHtml = renderThreadsTab(p);
   else bodyHtml = renderActivityTab(p);
 
