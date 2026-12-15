@@ -10,15 +10,17 @@ Nothing in the plugin knows about any particular topic. Trips, health goals, a j
 
 1. **Passive capture (`on_session_end`)**: queues ended non-cron sessions in a local SQLite database (`<HERMES_HOME>/pulse-lite/pulse-lite.db`). Deleting a chat (`on_session_delete`, reason `delete`) removes what pulse-lite learned from it: its quotes, and any thread that came only from it.
 2. **Planner (`core/planner.py`)**: reads each queued transcript in-process through Hermes' storage interface and makes one auxiliary call (`call_llm(task="compression")`) that sees the new messages and the open threads. It returns new or changed **threads**. A thread is one ongoing situation, with:
+   - `title`: a short name, as the user would call it;
    - `situation`: what is going on;
+   - `steps`: a checklist (2–8) of what needs to happen for it to be done, by the user or by Hermes. A plan never unticks a step;
    - `known` / `unknown`: what is settled and what is still open;
    - `horizon`: a date or window, `ongoing`, or `none`;
    - `review_at`: when to look again even if nobody mentions it;
-   - up to three **moves**: possible messages, each with a kind (`ask`, `offer`, `check_in`, `remind`), a brief, a reason, and a time window.
+   - up to three **moves**: possible messages, each with a kind (`ask`, `offer`, `check_in`, `remind`), a brief, a reason, and a time window. Moves aim at the next open step.
 
    Every change must quote the chat line it rests on. Hermes saying "I'll do X" is never a move, and passing technical questions or finished work never become threads.
 3. **Re-planning as time passes**: a tick re-plans, in one batched call, the threads whose `review_at` has passed. It sees each thread's move history and the current time, so a thread can ripen as its horizon gets closer, move on after an unanswered question, go dormant, or close.
-4. **Decision gate (`core/gate.py`)**: candidates are the due moves, at most one per thread and and a thread rests 4 hours after a message (a reminder that became due since is the exception); how often a thread is touched is the planner's call, and it keeps a touch due within 2 days for every active thread. Dormant memories from the profile's memory store (Hermes **native** memory, **Hindsight** or **Mnemosyne**, see [Memory source](#memory-source)), recent **Obsidian Vault** notes and optional [local signals](#local-signal-sources) ride along as supporting context. One auxiliary call, or JEV plus a writer, returns `send: false` unless a move clears `min_score` (default `7/10`), and otherwise writes one natural, grounded message.
+4. **Decision gate (`core/gate.py`)**: candidates are the due moves, at most one per thread, and a thread rests 4 hours after a message (a reminder that became due since is the exception); how often a thread is touched is the planner's call, and it keeps a touch due within 2 days for every active thread. Dormant memories from the profile's memory store (Hermes **native** memory, **Hindsight** or **Mnemosyne**, see [Memory source](#memory-source)), recent **Obsidian Vault** notes and optional [local signals](#local-signal-sources) ride along as supporting context. One auxiliary call, or JEV plus a writer, returns `send: false` unless a move clears `min_score` (default `7/10`), and otherwise writes one natural, grounded message.
 5. **Pacing**: never delivers during quiet hours (`22:00–07:00 America/Chicago`), sends at most `max_nudges_per_day` (default `5`) per channel, spaces sends via `spontaneous_jitter` (`08:30–20:30`), and keeps planning even after the day's cap is spent.
 
 Every move is written from the thread alone. When a situation needs fresh outside information (news, prices, weather), the move is an `offer` to look it up; the home agent does that with its tools when the user says yes. See `docs/design/threads.md`.
@@ -113,7 +115,7 @@ Environment variables (optional):
 - **Slash command (`/pulselite`)**:
   - `/pulselite`: status (queue, scans, active threads, planned moves, home chat)
   - `/pulselite home`: bind the current chat as the primary delivery target
-  - `/pulselite threads`: list active threads and their next move
+  - `/pulselite threads`: list active threads with their title, step progress and next move
   - `/pulselite digest`: dry-run the decision gate and print what it would say (or why it stayed quiet)
   - `/pulselite nudge-now` (or `nudge`): compose and inject into the home chat immediately
   - `/pulselite done <thread>`: close a thread as finished
