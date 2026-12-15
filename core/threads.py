@@ -34,6 +34,7 @@ MAX_ACTIVE_THREADS = 60
 DEFAULT_REVIEW_DAYS = 7
 DEFAULT_MOVE_DAYS = 7
 POST_SEND_REVIEW_HOURS = 12
+THREAD_GAP_HOURS = 4
 HISTORY_MOVES = 5
 RESPONSE_WINDOW_HOURS = 12
 PROFILE_MOVES = 50
@@ -160,11 +161,11 @@ def due_for_review(conn: sqlite3.Connection, now: float, limit: int) -> List[Dic
     return out
 
 
-def due_moves(conn: sqlite3.Connection, now: float, today_start: float) -> List[Dict[str, Any]]:
+def due_moves(conn: sqlite3.Connection, now: float) -> List[Dict[str, Any]]:
     """Planned moves inside their window on active, unsnoozed threads, one
-    per thread (the soonest to expire). A thread is messaged at most once a
-    day: once nudged today it offers only a `remind` move that became due
-    today. When to touch a thread again is the planner's call (`not_before`,
+    per thread (the soonest to expire). A thread rests `THREAD_GAP_HOURS`
+    after a message, except for a `remind` move that became due after it.
+    When to touch a thread again is the planner's call (`not_before`,
     re-planned with the send history after every send)."""
     rows = conn.execute(
         "SELECT m.id, m.kind, m.brief, m.why, m.expires,"
@@ -172,10 +173,10 @@ def due_moves(conn: sqlite3.Connection, now: float, today_start: float) -> List[
         " FROM moves m JOIN threads t ON t.id = m.thread_id"
         " WHERE m.state='planned' AND m.not_before <= ? AND m.expires > ?"
         " AND t.status='active' AND t.snooze_until <= ?"
-        " AND (t.last_nudged_at IS NULL OR t.last_nudged_at < ?"
-        "      OR (m.kind='remind' AND m.not_before >= ?))"
+        " AND (t.last_nudged_at IS NULL OR t.last_nudged_at <= ?"
+        "      OR (m.kind='remind' AND m.not_before > t.last_nudged_at))"
         " ORDER BY m.expires, m.id",
-        (now, now, now, today_start, today_start),
+        (now, now, now, now - THREAD_GAP_HOURS * 3600),
     ).fetchall()
     out: List[Dict[str, Any]] = []
     taken: set = set()

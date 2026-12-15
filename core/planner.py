@@ -32,6 +32,7 @@ MAX_FACTS = 8
 MAX_UNKNOWNS = 5
 MAX_STEPS = 8
 TITLE_CHARS = 60
+NEXT_TOUCH_DAYS = 2
 STEP_CHARS = 120
 TEXT_CHARS = 400
 FACT_CHARS = 200
@@ -65,7 +66,7 @@ _FIELDS = f"""Thread fields:
   - "why": why it helps, and why at that time
   - "not_before": "YYYY-MM-DD" or "YYYY-MM-DDTHH:MM", the earliest sensible time
   - "expires": "YYYY-MM-DD", after which it no longer makes sense
-  Choose moves that move the situation forward, and at most one "ask" per thread. Keep a next touch planned for every active thread: a light, simple check-in (for example, how the planning is coming along) is welcome and needs no new information or detail. Touch more often as the horizon approaches (every day or two in the last week before a dated event) and less often for slow, ongoing goals; Hermes sends at most one message per thread per day. A move is a short message written only from this thread, with no lookups: it cannot contain fresh information, so a message that needs fresh information is an "offer" to look it up. Hermes saying "I will do X" is not a move: a move is something a later message can actually deliver. Returning "moves" replaces the thread's planned moves; leave the key out to keep them, or return [] to clear them.
+  Choose moves that move the situation forward, and at most one "ask" per thread. Aim them at the next open step: ask for what it needs from the user, offer to do it when Hermes can, or check whether the user has done it. Every active thread always has a move whose "not_before" is within {NEXT_TOUCH_DAYS} days of the current or reference time; for a slow, ongoing goal keep it light (a simple check-in on how it is going needs no new information or detail). Touch more often as the horizon approaches (daily in the last week before a dated event). Hermes waits at least {threads.THREAD_GAP_HOURS} hours between messages on one thread, so a later move the same day is fine when it is useful then. A move is a short message written only from this thread, with no lookups: it cannot contain fresh information, so a message that needs fresh information is an "offer" to look it up. Hermes saying "I will do X" is not a move: a move is something a later message can actually deliver. Returning "moves" replaces the thread's planned moves; leave the key out to keep them, or return [] to clear them.
 
 The response profile says how often the user replied to recent messages of each kind (a reply in the home chat within {threads.RESPONSE_WINDOW_HOURS} hours). Lean toward the kinds the user answers and plan fewer of the kinds they leave unanswered.
 
@@ -83,7 +84,7 @@ Return only a JSON object {"threads": [...]} with the threads that are new or th
 REPLAN_PROMPT = _PURPOSE + f"""
 Time has passed since the threads below were planned. For each one, decide from the current time what Hermes could usefully do next. Each thread lists its planned moves and the moves already sent, with their dates. A sent move's "outcome" is "engaged" when the user replied within {threads.RESPONSE_WINDOW_HOURS} hours, "ignored" when they did not, and empty when it is not known yet or the message went out on their phone.
 
-- A sent message is not repeated unless circumstances changed; an "ignored" message is not sent again in the same form soon, and an unanswered "ask" is not asked again soon. A recent message is no reason to go quiet: plan the next touch for a later day, and give a thread whose last messages were ignored more room.
+- A sent message is not repeated unless circumstances changed; an "ignored" message is not sent again in the same form soon, and an unanswered "ask" is not asked again soon. A recent message is no reason to go quiet: plan the next touch for later, and give a thread whose last messages were ignored a lighter touch.
 - Close a thread whose horizon has passed when nothing is left to help with.
 
 Return only a JSON object {{"threads": [...]}} with exactly one entry per thread below, each with its "id" and every field.

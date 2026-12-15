@@ -20,6 +20,8 @@ are published automatically from this file (see README, "Releasing").
 ### Changed
 - Schema v7 adds `threads.title` and `threads.steps`. The upgrade sets `review_at` to now for every active thread, so the next tick re-plans them (one batched call per profile) and each gets a title and steps.
 - Planner output grows by a title and up to 8 short steps per updated thread. The number of model calls is unchanged.
+- **Closer, step-driven touches.** The planner aims each move at the thread's next open step and keeps a move due within 2 days (`planner.NEXT_TOUCH_DAYS`) for every active thread, light for slow ongoing goals. Before, slow goals could go about a week without a planned touch.
+- **A gap replaces once a day.** A thread rests 4 hours after a message (`threads.THREAD_GAP_HOURS`) instead of until the next calendar day, so a useful follow-up can go out the same day. A `remind` that became due after the last message is still exempt. The daily cap (`max_nudges_per_day`) is unchanged.
 
 ## [0.5.1] - 2026-12-14
 

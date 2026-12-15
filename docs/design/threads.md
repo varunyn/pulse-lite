@@ -184,8 +184,8 @@ in the index at lower priority and can be revived by new chat.
 On a tick that passes quiet hours, caps, the send window, and home checks:
 
 1. Candidates are **due moves**: `not_before <= now < expires`, thread
-   `active`, the thread not already messaged today (keyed on thread id, so it
-   needs no topic matching), and the move not snoozed. The planner owns the
+   `active`, the thread not messaged in the last `THREAD_GAP_HOURS` (4; keyed on
+   thread id, so it needs no topic matching), and the move not snoozed. The planner owns the
    pace: `not_before` and the re-plan after every send decide when a thread
    is touched again.
 2. Supporting context comes from the existing sources: recent Vault notes,
@@ -250,9 +250,13 @@ push-back, the one-ledger-row-per-tick rule, and reserve/release slots.
 
 New:
 
-- At most one message per thread per day, unless a `remind` move's
-  `not_before` is today. (A fixed 72-hour cooldown was dropped before
-  release: it overrode the planner and silenced a trip two days out.)
+- A thread rests `THREAD_GAP_HOURS` (4) after a message, unless a `remind`
+  move became due after it. (A fixed 72-hour cooldown was dropped before
+  release: it overrode the planner and silenced a trip two days out. The
+  later once-a-day rule was replaced in 0.6.0: it held a same-day follow-up
+  on a trip until the next day.)
+- Every active thread keeps a move due within `NEXT_TOUCH_DAYS` (2), aimed
+  at its next open step; slow goals get a light one.
 - An unanswered `ask` is not re-asked. The re-plan sees the `ignored` outcome
   and chooses something else or lets the thread rest.
 - `MAX_ACTIVE_THREADS` (default 60). Beyond that, the least recently active

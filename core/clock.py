@@ -58,8 +58,3 @@ def parse_local(value: Any, *, end_of_day: bool = False) -> Optional[float]:
     except ValueError:
         return None
     return None
-
-
-def day_start(dt: datetime) -> float:
-    """The first instant of *dt*'s local day."""
-    return dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()

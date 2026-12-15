@@ -258,7 +258,7 @@ class TestApplyAndQueries(ThreadsTestCase):
         self.move(self.thread("Lapsed"), expires=self.now - 1)
         self.move(self.thread("Snoozed", snooze_until=self.now + DAY))
         self.move(self.thread("Resting", status="dormant"))
-        found = threads.due_moves(self.conn(), self.now, self.now - 3600)
+        found = threads.due_moves(self.conn(), self.now)
         self.assertEqual([(m["situation"], m["kind"]) for m in found], [("Due", "ask")])
 
     def test_closed_threads_are_never_reopened_by_a_plan(self):
@@ -270,17 +270,17 @@ class TestApplyAndQueries(ThreadsTestCase):
         self.assertEqual(changed, [])
         self.assertEqual(threads.get(conn, thread_id)["status"], "closed")
 
-    def test_a_thread_is_messaged_once_a_day_except_for_a_reminder_due_today(self):
-        today_start = self.now - 3600
-        nudged_today = today_start + 60
-        self.move(self.thread("Nudged today", last_nudged_at=nudged_today), "check_in")
-        self.move(self.thread("Old reminder", last_nudged_at=nudged_today), "remind",
-                  not_before=today_start - DAY)
-        self.move(self.thread("Today's reminder", last_nudged_at=nudged_today), "remind",
-                  not_before=today_start + 60)
-        self.move(self.thread("Nudged yesterday", last_nudged_at=today_start - 60), "check_in")
-        found = threads.due_moves(self.conn(), self.now, today_start)
-        self.assertCountEqual([m["situation"] for m in found], ["Today's reminder", "Nudged yesterday"])
+    def test_a_thread_rests_after_a_message_except_for_a_reminder_due_since(self):
+        gap = threads.THREAD_GAP_HOURS * 3600
+        just_nudged = self.now - gap + 60
+        self.move(self.thread("Just nudged", last_nudged_at=just_nudged), "check_in")
+        self.move(self.thread("Old reminder", last_nudged_at=just_nudged), "remind",
+                  not_before=just_nudged - 60)
+        self.move(self.thread("New reminder", last_nudged_at=just_nudged), "remind",
+                  not_before=just_nudged + 60)
+        self.move(self.thread("Rested", last_nudged_at=self.now - gap), "check_in")
+        found = threads.due_moves(self.conn(), self.now)
+        self.assertCountEqual([m["situation"] for m in found], ["New reminder", "Rested"])
 
     def test_mark_sent_rests_the_thread_and_brings_the_review_forward(self):
         conn = self.conn()

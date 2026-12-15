@@ -229,7 +229,7 @@ def _threads(db: _Reader, out: dict) -> None:
              created, touched, nudged, title, steps) in rows
     ]
     if db.has("moves"):
-        due = threads.due_moves(db.conn, now, clock.day_start(clock.now()))
+        due = threads.due_moves(db.conn, now)
         out["due_moves"] = len(due)
         out["next_move"] = {key: due[0][key] for key in (
             "thread_id", "move_id", "kind", "brief", "why", "expires",
