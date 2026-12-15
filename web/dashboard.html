@@ -213,8 +213,11 @@
   .checklist { list-style: none; margin: 0; padding: 0; font-size: .86rem; }
   .checklist li { display: grid; grid-template-columns: 1.3rem 1fr; gap: .1rem; padding: .12rem 0; }
   .checklist .box { color: var(--muted); }
+  .step-box { background: transparent; border: 0; padding: 0; margin: 0; font: inherit; font-size: 1rem;
+    line-height: 1.3; color: var(--muted); cursor: pointer; text-align: left; }
+  .step-box:hover { color: var(--accent); border: 0; }
   .checklist li.done { color: var(--muted); }
-  .checklist li.done .box { color: var(--green); }
+  .checklist li.done .box, .checklist li.done .step-box { color: var(--green); }
   .checklist details summary { cursor: pointer; color: var(--muted); font-size: .8rem; padding: .15rem 0; }
   .goal-next { font-size: .84rem; border-top: 1px solid var(--line-soft); padding-top: .45rem; }
   .goal-next .muted { font-size: .78rem; }
@@ -825,22 +828,19 @@ function nextMoveLabel(m) {
   const n = daysBetween(new Date(), d);
   return n <= 0 ? "due now" : n === 1 ? "tomorrow" : "from " + fmtDay(d);
 }
-function checklist(open, settled) {
-  const item = (text, done) =>
-    `<li class="${done ? "done" : ""}"><span class="box" aria-hidden="true">${done ? "☑" : "☐"}</span><span>${esc(text)}</span></li>`;
-  const SHOW = 4;
-  const settledHtml = settled.length
-    ? (settled.length <= SHOW ? settled.map(k => item(k, true)).join("")
-      : settled.slice(0, SHOW - 1).map(k => item(k, true)).join("") +
-        `<li><span></span><details><summary>${settled.length - SHOW + 1} more settled</summary>` +
-        `<ul class="checklist">${settled.slice(SHOW - 1).map(k => item(k, true)).join("")}</ul></details></li>`)
-    : "";
-  return `<ul class="checklist" aria-label="Checklist">${open.map(u => item(u, false)).join("")}${settledHtml}</ul>`;
+// Steps are the planner's checklist; ticking one runs the plugin's own
+// `set_step` (a plan never unticks a step, only the user does).
+function stepsList(p, t) {
+  return `<ul class="checklist" aria-label="Steps">` + t.steps.map(s =>
+    `<li class="${s.done ? "done" : ""}"><button class="step-box act"${EMBEDDED ? " disabled" : ""} role="checkbox" aria-checked="${s.done}"` +
+    ` data-profile="${esc(p.profile)}" data-action="step" data-id="${t.id}" data-step="${esc(s.text)}" data-done="${!s.done}"` +
+    ` title="${s.done ? "Untick" : "Tick"}">${s.done ? "☑" : "☐"}</button><span>${esc(s.text)}</span></li>`).join("") + `</ul>`;
 }
 function renderGoal(p, t, actBtn) {
-  const open = t.unknown || [], settled = t.known || [];
-  const total = open.length + settled.length;
-  const pct = total ? Math.round(100 * settled.length / total) : 0;
+  const steps = t.steps || [], open = t.unknown || [], settled = t.known || [];
+  const total = steps.length;
+  const doneCount = steps.filter(s => s.done).length;
+  const pct = total ? Math.round(100 * doneCount / total) : 0;
   const hz = horizonLabel(t.horizon);
   const now = Date.now() / 1000;
   const snoozed = t.snooze_until && t.snooze_until > now;
@@ -854,12 +854,20 @@ function renderGoal(p, t, actBtn) {
     ? `<div class="goal-next"><span class="chip info">${esc(MOVE_KIND[next.kind] || next.kind)}</span> ${esc(next.brief)}` +
       ` <span class="muted">· ${esc(nextMoveLabel(next))}</span></div>`
     : `<div class="goal-next muted">Nothing planned — pulse-lite will look again ${t.review_at ? "on " + esc(t.review_at) : "later"}.</div>`;
+  const questions = open.length
+    ? `<div class="small"><span class="muted">Still to figure out:</span><ul class="unknowns">` +
+      open.map(u => `<li>${esc(u)}</li>`).join("") + `</ul></div>` : "";
+  const facts = settled.length
+    ? `<details class="small"><summary class="muted">What's settled (${settled.length})</summary>` +
+      `<ul class="unknowns">${settled.map(k => `<li>${esc(k)}</li>`).join("")}</ul></details>` : "";
   return `<article class="goal thread${snoozed ? " dim" : ""}">` +
-    `<p class="situation">${longText(t.situation)}</p>` +
+    `<p class="situation">${esc(t.title || t.situation)}</p>` +
+    (t.title ? `<p class="muted small" style="margin:0">${longText(t.situation)}</p>` : "") +
     `<div class="goal-when">${when}</div>` +
-    (total ? `<div class="progress"><span>${settled.length} of ${total} settled</span>` +
-      `<span class="track"><span class="fill" style="width:${pct}%"></span></span></div>` : "") +
-    (total ? checklist(open, settled) : "") +
+    (total ? `<div class="progress"><span>${doneCount} of ${total} done</span>` +
+      `<span class="track"><span class="fill" style="width:${pct}%"></span></span></div>` + stepsList(p, t)
+      : `<p class="muted small" style="margin:0">Steps appear after pulse-lite next plans this goal.</p>`) +
+    questions + facts +
     nextHtml +
     `<p class="threadacts" style="margin:.1rem 0 0"><span class="threadstatus"></span>` +
     `${actBtn("done", "Done", t.id, null, true)}${actBtn("snooze", "Snooze 3d", t.id, 3)}</p>` +
@@ -874,7 +882,7 @@ function renderGoalsTab(p) {
   const resting = all.filter(t => t.status !== "active");
   const cleared = p.closed_threads || [];
   const intro = `<p class="muted small" style="margin:0 0 .9rem;max-width:78ch">Goals are the ongoing things pulse-lite picked up from your chats. ` +
-    `☐ is still open, ☑ is already settled; both update after each chat.</p>`;
+    `Steps update after each chat; tick one yourself and it stays ticked until you untick it.</p>`;
   const grid = active.length
     ? `<div class="goals">${active.map(t => renderGoal(p, t, actBtn)).join("")}</div>`
     : '<p class="empty">No active goals yet. They appear after a chat about something ongoing ends and is read.</p>';
@@ -883,7 +891,7 @@ function renderGoalsTab(p) {
       `<div class="goals" style="margin-top:.6rem">${resting.map(t => renderGoal(p, t, actBtn)).join("")}</div></details>` : "";
   const clearedHtml = cleared.length
     ? `<h3 class="goals-section">Cleared</h3><ul class="cleared">` + cleared.map(c =>
-        `<li><span class="tick">✓</span>${esc(c.situation)}` +
+        `<li><span class="tick">✓</span>${esc(c.title || c.situation)}` +
         `<div class="muted small">${esc(c.closed_reason || "closed")} · ${esc(fmtTime(c.closed_at))}</div></li>`).join("") + `</ul>` : "";
   return intro + grid + restingHtml + clearedHtml;
 }
@@ -893,7 +901,7 @@ function renderFeedTab(p) {
   const byId = {};
   for (const t of p.threads || []) byId[t.id] = t;
   for (const c of p.closed_threads || []) byId[c.id] = c;
-  const about = id => byId[id] ? `<div class="about">About: ${esc(byId[id].situation)}</div>` : "";
+  const about = id => byId[id] ? `<div class="about">About: ${esc(byId[id].title || byId[id].situation)}</div>` : "";
   const upcoming = (p.threads || []).filter(t => t.status === "active")
     .flatMap(t => (t.planned || []).map(m => ({ ...m, thread_id: t.id })))
     .sort((a, b) => String(a.not_before || "").localeCompare(String(b.not_before || "")))
@@ -912,7 +920,7 @@ function renderFeedTab(p) {
       `<span>${esc(fmtClock(f.ts))}</span></div>${about(f.thread_id)}</article>` }))
     .concat((p.closed_threads || []).filter(c => c.closed_at && Date.now() / 1000 - c.closed_at < 14 * 86400)
       .map(c => ({ ts: c.closed_at, html:
-        `<article class="feed-item clear"><span class="tick" style="color:var(--green)">✓</span> Cleared: ${esc(c.situation)}` +
+        `<article class="feed-item clear"><span class="tick" style="color:var(--green)">✓</span> Cleared: ${esc(c.title || c.situation)}` +
         `<div class="about">${esc(c.closed_reason || "closed")} · ${esc(fmtClock(c.closed_at))}</div></article>` })))
     .sort((a, b) => b.ts - a.ts);
   let lastDay = "", timeline = "";
@@ -1419,6 +1427,25 @@ document.addEventListener("click", async (ev) => {
       if (err.httpStatus === 404 || err.actionStatus === "not_found") load();
       else btn.disabled = false;
     }
+    return;
+  }
+  if (action === "step") {
+    btn.disabled = true;
+    try {
+      const r = await fetch("/api/action", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profile, action, thread_id: Number(id),
+          step: btn.dataset.step, done: btn.dataset.done === "true" }),
+      });
+      let payload = {};
+      try { payload = await r.json(); } catch (_) {}
+      if (!r.ok || !payload.ok) throw new Error(payload.status === "not_found"
+        ? "that step changed since this page loaded" : (payload.error || "HTTP " + r.status));
+      showToast((btn.dataset.done === "true" ? "Ticked: " : "Unticked: ") + btn.dataset.step, false);
+    } catch (err) {
+      showToast("Couldn't update the step: " + err.message, true);
+    }
+    await load();
     return;
   }
   if ((action === "done" || action === "stop") && !confirm(

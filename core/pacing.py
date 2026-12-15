@@ -71,7 +71,7 @@ def send_window(conn: sqlite3.Connection, now_dt: datetime, max_nudges: int = MA
 def push_back_window(conn: sqlite3.Connection, now_dt: datetime) -> None:
     """Move today's window 1-2.5 hours out (after a send or a held-back gate)."""
     day = now_dt.strftime("%Y-%m-%d")
-    target = min(_at(now_dt, WINDOW_END) + 60, time.time() + random.randint(60, 150) * 60)
+    target = min(_at(now_dt, WINDOW_END) + 60, now_dt.timestamp() + random.randint(60, 150) * 60)
     conn.execute("INSERT OR REPLACE INTO jitter_targets(day, target_ts) VALUES(?, ?)", (day, target))
 
 

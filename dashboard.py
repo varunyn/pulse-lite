@@ -203,9 +203,11 @@ def _threads(db: _Reader, out: dict) -> None:
     if db.has("moves"):
         out["moves_by_kind"] = dict(db.rows(
             "SELECT kind, COUNT(*) FROM moves WHERE state='planned' GROUP BY kind"))
+    title_col = db.column("threads", "title", "''")
+    steps_col = db.column("threads", "steps", "'[]'")
     rows = db.rows(
         "SELECT id, situation, known, unknown, horizon, review_at, status, snooze_until,"
-        " created_at, touched_at, last_nudged_at FROM threads WHERE status != 'closed'"
+        f" created_at, touched_at, last_nudged_at, {title_col}, {steps_col} FROM threads WHERE status != 'closed'"
         " ORDER BY status = 'active' DESC, touched_at DESC, id DESC LIMIT ?", (OPEN_THREADS,))
     moves = _move_rows(db, [r[0] for r in rows])
     # Latest vote per thread, so the page shows the effect of Meh/Liked/Snooze
@@ -217,16 +219,17 @@ def _threads(db: _Reader, out: dict) -> None:
             votes[int(tid)] = {"vote": str(vote)}
     now = time.time()
     out["threads"] = [
-        {"id": tid, "situation": situation, "known": json.loads(known or "[]"),
+        {"id": tid, "title": title, "steps": json.loads(steps or "[]"),
+         "situation": situation, "known": json.loads(known or "[]"),
          "unknown": json.loads(unknown or "[]"), "horizon": horizon, "status": status,
          "review_at": _date(review_at), "snooze_until": snooze if snooze and snooze > now else None,
          "created_at": created, "touched_at": touched, "last_nudged_at": nudged,
          **moves[tid], "feedback": votes.get(tid)}
         for (tid, situation, known, unknown, horizon, review_at, status, snooze,
-             created, touched, nudged) in rows
+             created, touched, nudged, title, steps) in rows
     ]
     if db.has("moves"):
-        due = threads.due_moves(db.conn, now, clock.day_start(clock.now()))
+        due = threads.due_moves(db.conn, now)
         out["due_moves"] = len(due)
         out["next_move"] = {key: due[0][key] for key in (
             "thread_id", "move_id", "kind", "brief", "why", "expires",
@@ -237,11 +240,12 @@ def _closed_threads(db: _Reader, out: dict) -> None:
     """The most recently closed threads (the Goals tab's "cleared" list)."""
     if not db.has("threads"):
         return
+    title_col = db.column("threads", "title", "''")
     out["closed_threads"] = [
-        {"id": tid, "situation": situation, "known": json.loads(known or "[]"),
+        {"id": tid, "title": title, "situation": situation, "known": json.loads(known or "[]"),
          "closed_reason": reason or "", "closed_at": closed_at}
-        for tid, situation, known, reason, closed_at in db.rows(
-            "SELECT id, situation, known, closed_reason, updated_at FROM threads"
+        for tid, title, situation, known, reason, closed_at in db.rows(
+            f"SELECT id, {title_col}, situation, known, closed_reason, updated_at FROM threads"
             " WHERE status = 'closed' ORDER BY updated_at DESC, id DESC LIMIT ?",
             (CLOSED_THREADS,))]
 
@@ -461,7 +465,7 @@ def collect(home: Path, hours: int) -> dict:
 
 # ── actions ───────────────────────────────────────────────────────────────────
 
-ACTIONS = ("done", "stop", "snooze", "liked", "meh", "tick_feedback")
+ACTIONS = ("done", "stop", "snooze", "liked", "meh", "step", "tick_feedback")
 
 
 class ActionError(ValueError):
@@ -504,7 +508,7 @@ def _parse_id(raw_id: Any, name: str) -> int:
 
 
 def execute_action(home: Path, profile: str, action: str, *, thread_id=None, days=None,
-                   event_id=None, verdict=None, note=None) -> dict:
+                   event_id=None, verdict=None, note=None, step=None, done=None) -> dict:
     """Run one dashboard action against a profile through its deployed plugin."""
     if action not in ACTIONS:
         raise ValueError(f"unknown action: {action!r}")
@@ -528,6 +532,10 @@ def execute_action(home: Path, profile: str, action: str, *, thread_id=None, day
         except (TypeError, ValueError):
             snooze_days = 3
         result = core.threads.snooze(parsed, days=snooze_days)
+    elif action == "step":
+        if not isinstance(step, str) or not isinstance(done, bool):
+            raise ValueError("action 'step' requires a step text and done true/false")
+        result = core.threads.set_step(parsed, step, done)
     else:
         result = core.threads.vote(parsed, action)
     return {**base, "thread_id": parsed, **_checked(action, result)}
@@ -599,6 +607,7 @@ class Handler(BaseHTTPRequestHandler):
                 thread_id=payload.get("thread_id"), days=payload.get("days"),
                 event_id=payload.get("event_id"),
                 verdict=payload.get("verdict"), note=payload.get("note"),
+                step=payload.get("step"), done=payload.get("done"),
             )
         except ActionError as exc:
             self._send_json({"ok": False, "error": str(exc)[:300],

@@ -30,6 +30,10 @@ MAX_THREADS_PER_REPLY = 8
 MAX_MOVES = 3
 MAX_FACTS = 8
 MAX_UNKNOWNS = 5
+MAX_STEPS = 8
+TITLE_CHARS = 60
+NEXT_TOUCH_DAYS = 2
+STEP_CHARS = 120
 TEXT_CHARS = 400
 FACT_CHARS = 200
 REPLAN_BATCH = 8
@@ -48,9 +52,11 @@ A thread is one ongoing situation in the user's life that a well-timed message c
 
 _FIELDS = f"""Thread fields:
 - "id": the id of an existing thread these lines continue, or null for a new thread. Update an existing thread rather than creating a near-duplicate.
+- "title": a short name for the thread, 2-6 words, as the user would call it (for example "Hawaii trip").
 - "situation": 1-2 sentences, third person, on what is going on now.
 - "known": facts established in chat that matter for helping (at most {MAX_FACTS}). Only what was actually said; never guess.
 - "unknown": open details that would change what help is useful, most important first (at most {MAX_UNKNOWNS}).
+- "steps": the thread's checklist: the concrete things that need to happen for it to be done, by the user or by Hermes, in order, including the ones already done (2-{MAX_STEPS}), each {{"text": short imperative phrase, "done": true or false}}. Every active thread has steps: when a thread has none yet, write them now from what is known. Mark a step done only when the chat shows it happened. Keep the wording of existing steps unchanged so their ticks carry over; a step the user ticked stays done. Return the whole list, or leave the key out to keep it.
 - "horizon": "YYYY-MM-DD", "YYYY-MM-DD..YYYY-MM-DD", "ongoing", or "none". Use a date only when one was said or resolves unambiguously from what was said.
 - "review_at": "YYYY-MM-DD", when to look at this thread again even if the user says nothing (for example shortly before the horizon, or when a check-in would feel natural; within a few days while the horizon is near).
 - "status": "active"; "dormant" when nothing is worth doing until the user brings it up again; "closed" when it finished, was dropped, or the user declined help (then add "closed_reason").
@@ -60,7 +66,7 @@ _FIELDS = f"""Thread fields:
   - "why": why it helps, and why at that time
   - "not_before": "YYYY-MM-DD" or "YYYY-MM-DDTHH:MM", the earliest sensible time
   - "expires": "YYYY-MM-DD", after which it no longer makes sense
-  Choose moves that move the situation forward, and at most one "ask" per thread. Keep a next touch planned for every active thread: a light, simple check-in (for example, how the planning is coming along) is welcome and needs no new information or detail. Touch more often as the horizon approaches (every day or two in the last week before a dated event) and less often for slow, ongoing goals; Hermes sends at most one message per thread per day. A move is a short message written only from this thread, with no lookups: it cannot contain fresh information, so a message that needs fresh information is an "offer" to look it up. Hermes saying "I will do X" is not a move: a move is something a later message can actually deliver. Returning "moves" replaces the thread's planned moves; leave the key out to keep them, or return [] to clear them.
+  Choose moves that move the situation forward, and at most one "ask" per thread. Aim them at the next open step: ask for what it needs from the user, offer to do it when Hermes can, or check whether the user has done it. Every active thread always has a move whose "not_before" is within {NEXT_TOUCH_DAYS} days of the current or reference time; for a slow, ongoing goal keep it light (a simple check-in on how it is going needs no new information or detail). Touch more often as the horizon approaches (daily in the last week before a dated event). Hermes waits at least {threads.THREAD_GAP_HOURS} hours between messages on one thread, so a later move the same day is fine when it is useful then. A move is a short message written only from this thread, with no lookups: it cannot contain fresh information, so a message that needs fresh information is an "offer" to look it up. Hermes saying "I will do X" is not a move: a move is something a later message can actually deliver. Returning "moves" replaces the thread's planned moves; leave the key out to keep them, or return [] to clear them.
 
 The response profile says how often the user replied to recent messages of each kind (a reply in the home chat within {threads.RESPONSE_WINDOW_HOURS} hours). Lean toward the kinds the user answers and plan fewer of the kinds they leave unanswered.
 
@@ -78,7 +84,7 @@ Return only a JSON object {"threads": [...]} with the threads that are new or th
 REPLAN_PROMPT = _PURPOSE + f"""
 Time has passed since the threads below were planned. For each one, decide from the current time what Hermes could usefully do next. Each thread lists its planned moves and the moves already sent, with their dates. A sent move's "outcome" is "engaged" when the user replied within {threads.RESPONSE_WINDOW_HOURS} hours, "ignored" when they did not, and empty when it is not known yet or the message went out on their phone.
 
-- A sent message is not repeated unless circumstances changed; an "ignored" message is not sent again in the same form soon, and an unanswered "ask" is not asked again soon. A recent message is no reason to go quiet: plan the next touch for a later day, and give a thread whose last messages were ignored more room.
+- A sent message is not repeated unless circumstances changed; an "ignored" message is not sent again in the same form soon, and an unanswered "ask" is not asked again soon. A recent message is no reason to go quiet: plan the next touch for later, and give a thread whose last messages were ignored a lighter touch.
 - Close a thread whose horizon has passed when nothing is left to help with.
 
 Return only a JSON object {{"threads": [...]}} with exactly one entry per thread below, each with its "id" and every field.
@@ -130,6 +136,19 @@ def _texts(value: Any, count: int) -> Optional[List[str]]:
     return [t for t in (_text(v, FACT_CHARS) for v in value) if t][:count]
 
 
+def _steps(value: Any) -> Optional[List[Dict[str, Any]]]:
+    """The checklist as [{"text", "done"}], at most MAX_STEPS distinct texts;
+    None when the key is missing or not a list (the stored steps stay)."""
+    if not isinstance(value, list):
+        return None
+    out: List[Dict[str, Any]] = []
+    for entry in value:
+        text = _text(entry.get("text"), STEP_CHARS) if isinstance(entry, dict) else None
+        if text and all(s["text"] != text for s in out):
+            out.append({"text": text, "done": entry.get("done") is True})
+    return out[:MAX_STEPS]
+
+
 def _parse_move(entry: Any, now: float) -> Optional[Move]:
     if not isinstance(entry, dict) or entry.get("kind") not in threads.KINDS:
         return None
@@ -167,6 +186,12 @@ def _parse_thread(entry: Any, *, valid_ids: Set[int], lines: Optional[List[str]]
             return None
 
     fields: Dict[str, Any] = {}
+    title = _text(entry.get("title"), TITLE_CHARS)
+    if title:
+        fields["title"] = title
+    steps = _steps(entry.get("steps"))
+    if steps is not None:
+        fields["steps"] = steps
     situation = _text(entry.get("situation"), TEXT_CHARS)
     if situation:
         fields["situation"] = situation

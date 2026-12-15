@@ -13,7 +13,7 @@ from typing import Callable, Dict, Iterator, Tuple, Union
 
 from . import paths
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _TABLES = (
     # Sessions that ended and still need a scan. A failed scan is retried
@@ -22,13 +22,16 @@ _TABLES = (
     " session_id TEXT PRIMARY KEY, ended_at REAL NOT NULL,"
     " attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0)",
     # Ongoing situations in the user's life, maintained by the planner.
+    # `steps` is a JSON list of {"text", "done"}; a done step stays done
+    # until the user unticks it (`threads.apply`, `threads.set_step`).
     "CREATE TABLE IF NOT EXISTS threads("
     " id INTEGER PRIMARY KEY AUTOINCREMENT, situation TEXT NOT NULL,"
     " known TEXT NOT NULL DEFAULT '[]', unknown TEXT NOT NULL DEFAULT '[]',"
     " horizon TEXT NOT NULL DEFAULT 'none', review_at REAL NOT NULL DEFAULT 0,"
     " status TEXT NOT NULL DEFAULT 'active', closed_reason TEXT NOT NULL DEFAULT '',"
     " snooze_until REAL NOT NULL DEFAULT 0, created_at REAL NOT NULL,"
-    " updated_at REAL NOT NULL, touched_at REAL NOT NULL, last_nudged_at REAL)",
+    " updated_at REAL NOT NULL, touched_at REAL NOT NULL, last_nudged_at REAL,"
+    " title TEXT NOT NULL DEFAULT '', steps TEXT NOT NULL DEFAULT '[]')",
     # The sessions (and the words) a thread was built from.
     "CREATE TABLE IF NOT EXISTS thread_sessions("
     " thread_id INTEGER NOT NULL, session_id TEXT NOT NULL, evidence TEXT NOT NULL,"
@@ -121,6 +124,10 @@ _ADDED_COLUMNS = {
         ("why_now", "TEXT NOT NULL DEFAULT ''"),
     ),
     "feedback": (("thread_id", "INTEGER"),),
+    "threads": (
+        ("title", "TEXT NOT NULL DEFAULT ''"),
+        ("steps", "TEXT NOT NULL DEFAULT '[]'"),
+    ),
     "moves": (
         ("session_key", "TEXT NOT NULL DEFAULT ''"),
         ("replied_at", "REAL"),
@@ -182,6 +189,9 @@ _DATA_UPGRADES: Dict[int, Tuple[Union[str, Callable[[sqlite3.Connection], None]]
     6: ("UPDATE moves SET session_key = COALESCE((SELECT session_key FROM home LIMIT 1), '')"
         " WHERE state = 'sent' AND session_key = '' AND id IN (SELECT move_id FROM tick_events"
         " WHERE status = 'delivered' AND channel = 'home' AND move_id IS NOT NULL)",),
+    # Threads gained a title and steps: re-plan every active thread on the
+    # next tick so each gets them.
+    7: ("UPDATE threads SET review_at = 0 WHERE status = 'active'",),
 }
 
 _INDEXES = (

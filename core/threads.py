@@ -34,13 +34,14 @@ MAX_ACTIVE_THREADS = 60
 DEFAULT_REVIEW_DAYS = 7
 DEFAULT_MOVE_DAYS = 7
 POST_SEND_REVIEW_HOURS = 12
+THREAD_GAP_HOURS = 4
 HISTORY_MOVES = 5
 RESPONSE_WINDOW_HOURS = 12
 PROFILE_MOVES = 50
 
 _THREAD_COLUMNS = ("id", "situation", "known", "unknown", "horizon", "review_at", "status",
                    "closed_reason", "snooze_until", "created_at", "updated_at", "touched_at",
-                   "last_nudged_at")
+                   "last_nudged_at", "title", "steps")
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,7 @@ def _thread(row: Tuple[Any, ...]) -> Dict[str, Any]:
     thread = dict(zip(_THREAD_COLUMNS, row))
     thread["known"] = json.loads(thread["known"] or "[]")
     thread["unknown"] = json.loads(thread["unknown"] or "[]")
+    thread["steps"] = json.loads(thread["steps"] or "[]")
     return thread
 
 
@@ -130,8 +132,9 @@ def index(conn: sqlite3.Connection, limit: int = MAX_THREADS_IN_PROMPT) -> List[
     for row in rows:
         thread = _thread(row)
         out.append({
-            "id": thread["id"], "status": thread["status"], "situation": thread["situation"],
-            "known": thread["known"], "unknown": thread["unknown"], "horizon": thread["horizon"],
+            "id": thread["id"], "status": thread["status"], "title": thread["title"],
+            "situation": thread["situation"], "known": thread["known"],
+            "unknown": thread["unknown"], "steps": thread["steps"], "horizon": thread["horizon"],
             "planned": [{"kind": m["kind"], "brief": m["brief"]}
                         for m in _moves(conn, thread["id"], "planned")],
         })
@@ -148,8 +151,9 @@ def due_for_review(conn: sqlite3.Connection, now: float, limit: int) -> List[Dic
     for row in rows:
         thread = _thread(row)
         out.append({
-            "id": thread["id"], "situation": thread["situation"], "known": thread["known"],
-            "unknown": thread["unknown"], "horizon": thread["horizon"],
+            "id": thread["id"], "title": thread["title"], "situation": thread["situation"],
+            "known": thread["known"], "unknown": thread["unknown"], "steps": thread["steps"],
+            "horizon": thread["horizon"],
             "last_discussed": _date(thread["touched_at"]),
             "planned": _moves(conn, thread["id"], "planned"),
             "sent": _moves(conn, thread["id"], "sent", HISTORY_MOVES),
@@ -157,11 +161,11 @@ def due_for_review(conn: sqlite3.Connection, now: float, limit: int) -> List[Dic
     return out
 
 
-def due_moves(conn: sqlite3.Connection, now: float, today_start: float) -> List[Dict[str, Any]]:
+def due_moves(conn: sqlite3.Connection, now: float) -> List[Dict[str, Any]]:
     """Planned moves inside their window on active, unsnoozed threads, one
-    per thread (the soonest to expire). A thread is messaged at most once a
-    day: once nudged today it offers only a `remind` move that became due
-    today. When to touch a thread again is the planner's call (`not_before`,
+    per thread (the soonest to expire). A thread rests `THREAD_GAP_HOURS`
+    after a message, except for a `remind` move that became due after it.
+    When to touch a thread again is the planner's call (`not_before`,
     re-planned with the send history after every send)."""
     rows = conn.execute(
         "SELECT m.id, m.kind, m.brief, m.why, m.expires,"
@@ -169,10 +173,10 @@ def due_moves(conn: sqlite3.Connection, now: float, today_start: float) -> List[
         " FROM moves m JOIN threads t ON t.id = m.thread_id"
         " WHERE m.state='planned' AND m.not_before <= ? AND m.expires > ?"
         " AND t.status='active' AND t.snooze_until <= ?"
-        " AND (t.last_nudged_at IS NULL OR t.last_nudged_at < ?"
-        "      OR (m.kind='remind' AND m.not_before >= ?))"
+        " AND (t.last_nudged_at IS NULL OR t.last_nudged_at <= ?"
+        "      OR (m.kind='remind' AND m.not_before > t.last_nudged_at))"
         " ORDER BY m.expires, m.id",
-        (now, now, now, today_start, today_start),
+        (now, now, now, now - THREAD_GAP_HOURS * 3600),
     ).fetchall()
     out: List[Dict[str, Any]] = []
     taken: set = set()
@@ -240,8 +244,18 @@ def _insert_moves(conn: sqlite3.Connection, thread_id: int, moves: Tuple[Move, .
     )
 
 
-_JSON_FIELDS = ("known", "unknown")
-_UPDATABLE = ("situation", "known", "unknown", "horizon", "review_at", "status", "closed_reason")
+_JSON_FIELDS = ("known", "unknown", "steps")
+_UPDATABLE = ("title", "situation", "known", "unknown", "steps", "horizon", "review_at", "status",
+              "closed_reason")
+
+
+def _keep_ticks(conn: sqlite3.Connection, thread_id: int,
+                steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """*steps* with every step that is already done kept done: only the user
+    unticks a step (`set_step`), a plan never does."""
+    row = conn.execute("SELECT steps FROM threads WHERE id=?", (thread_id,)).fetchone()
+    done = {s["text"] for s in json.loads(row[0] or "[]") if s["done"]} if row else set()
+    return [{"text": s["text"], "done": s["done"] or s["text"] in done} for s in steps]
 
 
 def apply(conn: sqlite3.Connection, updates: List[ThreadUpdate], *, now: float,
@@ -265,6 +279,9 @@ def apply(conn: sqlite3.Connection, updates: List[ThreadUpdate], *, now: float,
             ).lastrowid
         else:
             thread_id = update.thread_id
+            if "steps" in update.fields:
+                values["steps"] = json.dumps(_keep_ticks(conn, thread_id, update.fields["steps"]),
+                                             ensure_ascii=False)
             values["updated_at"] = now
             if session_id:  # discussed again: a dormant thread wakes up
                 values["touched_at"] = now
@@ -411,7 +428,9 @@ def _record_vote(conn: sqlite3.Connection, thread_id: int, vote: str) -> None:
                  (thread_id, vote, time.time()))
 
 
-def _act(thread_id: Any, vote: str, op) -> Dict[str, Any]:
+def _act(thread_id: Any, vote: Optional[str], op) -> Dict[str, Any]:
+    """Run *op* on an open thread and record *vote* (None records none).
+    *op* may return a failure result instead, which then leaves no trace."""
     if type(thread_id) is not int or not 0 < thread_id < 2**63:
         return {"status": "bad_thread_id"}
     try:
@@ -419,8 +438,11 @@ def _act(thread_id: Any, vote: str, op) -> Dict[str, Any]:
             if not conn.execute("SELECT 1 FROM threads WHERE id=? AND status != 'closed'",
                                 (thread_id,)).fetchone():
                 return {"status": "not_found", "id": thread_id}
-            op(conn)
-            _record_vote(conn, thread_id, vote)
+            failed = op(conn)
+            if failed:
+                return failed
+            if vote:
+                _record_vote(conn, thread_id, vote)
     except Exception as exc:  # noqa: BLE001
         return {"status": "store_error", "error": str(exc)[:200]}
     return {"status": "ok", "id": thread_id}
@@ -440,9 +462,10 @@ def close(thread_id: Any, *, declined: bool = False) -> Dict[str, Any]:
 
 def snooze(thread_id: Any, days: int = 3) -> Dict[str, Any]:
     until = time.time() + max(1, int(days)) * 86400
-    result = _act(thread_id, "snooze",
-                  lambda conn: conn.execute("UPDATE threads SET snooze_until=? WHERE id=?",
-                                            (until, thread_id)))
+
+    def op(conn):
+        conn.execute("UPDATE threads SET snooze_until=? WHERE id=?", (until, thread_id))
+    result = _act(thread_id, "snooze", op)
     return {**result, "days": max(1, int(days))} if result["status"] == "ok" else result
 
 
@@ -450,3 +473,18 @@ def vote(thread_id: Any, choice: str) -> Dict[str, Any]:
     if choice not in VOTES:
         return {"status": "bad_vote"}
     return {**_act(thread_id, choice, lambda conn: None), "vote": choice}
+
+
+def set_step(thread_id: Any, text: Any, done: bool) -> Dict[str, Any]:
+    """Tick (or untick) the step whose text is *text*. A step the plan has
+    since reworded or dropped is `not_found`, so a stale page changes nothing."""
+    def op(conn):
+        steps = json.loads(conn.execute("SELECT steps FROM threads WHERE id=?",
+                                        (thread_id,)).fetchone()[0] or "[]")
+        if not any(s["text"] == text for s in steps):
+            return {"status": "not_found", "id": thread_id, "step": text}
+        conn.execute("UPDATE threads SET steps=? WHERE id=?", (json.dumps(
+            [{**s, "done": bool(done)} if s["text"] == text else s for s in steps],
+            ensure_ascii=False), thread_id))
+        return None
+    return {**_act(thread_id, None, op), "step": text, "done": bool(done)}

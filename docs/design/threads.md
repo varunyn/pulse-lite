@@ -1,6 +1,6 @@
 # Design: threads and moves
 
-Status: v0.5.0 implemented (threads and text moves) · v0.5.1 implemented in part (engaged/ignored outcomes, response profile, gate `why_now`) · v0.5.2 planned
+Status: v0.5.0 implemented (threads and text moves) · v0.5.1 implemented in part (engaged/ignored outcomes, response profile, gate `why_now`) · v0.5.2 planned · v0.6.0 implemented (goal titles and steps)
 
 ## Problem
 
@@ -57,9 +57,11 @@ message could help with. The model writes every field in its own words.
 
 | Field | Meaning |
 | --- | --- |
+| `title` | A short name for the thread, 2–6 words ("Hawaii trip"). Since v0.6.0. |
 | `situation` | One or two sentences: what is going on. |
 | `known` | Short list of facts already established in chat. |
 | `unknown` | Short list of open details that would change what help is useful. |
+| `steps` | The checklist of concrete things that need to happen, each `{text, done}` (at most 8). The planner writes and updates it, and the user can tick or untick a step from the dashboard. A plan never unticks a step: `threads.apply` keeps every done step done, and only the user's `set_step` clears one. Since v0.6.0. |
 | `horizon` | A date or window when one exists (`YYYY-MM-DD`, `YYYY-MM-DD..YYYY-MM-DD`), or `ongoing`, or `none`. |
 | `review_at` | When the planner wants to look at this thread again even if nothing is said. The model picks it. |
 | `status` | `active`, `dormant`, or `closed` (with a closing reason). |
@@ -182,8 +184,8 @@ in the index at lower priority and can be revived by new chat.
 On a tick that passes quiet hours, caps, the send window, and home checks:
 
 1. Candidates are **due moves**: `not_before <= now < expires`, thread
-   `active`, the thread not already messaged today (keyed on thread id, so it
-   needs no topic matching), and the move not snoozed. The planner owns the
+   `active`, the thread not messaged in the last `THREAD_GAP_HOURS` (4; keyed on
+   thread id, so it needs no topic matching), and the move not snoozed. The planner owns the
    pace: `not_before` and the re-plan after every send decide when a thread
    is touched again.
 2. Supporting context comes from the existing sources: recent Vault notes,
@@ -248,15 +250,19 @@ push-back, the one-ledger-row-per-tick rule, and reserve/release slots.
 
 New:
 
-- At most one message per thread per day, unless a `remind` move's
-  `not_before` is today. (A fixed 72-hour cooldown was dropped before
-  release: it overrode the planner and silenced a trip two days out.)
+- A thread rests `THREAD_GAP_HOURS` (4) after a message, unless a `remind`
+  move became due after it. (A fixed 72-hour cooldown was dropped before
+  release: it overrode the planner and silenced a trip two days out. The
+  later once-a-day rule was replaced in 0.6.0: it held a same-day follow-up
+  on a trip until the next day.)
+- Every active thread keeps a move due within `NEXT_TOUCH_DAYS` (2), aimed
+  at its next open step; slow goals get a light one.
 - An unanswered `ask` is not re-asked. The re-plan sees the `ignored` outcome
   and chooses something else or lets the thread rest.
 - `MAX_ACTIVE_THREADS` (default 60). Beyond that, the least recently active
   threads go dormant.
 
-## Data model (schema v5)
+## Data model (schema v5; v7 adds `threads.title` and `threads.steps`)
 
 New tables in `store.py`:
 

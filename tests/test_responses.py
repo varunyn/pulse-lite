@@ -323,7 +323,7 @@ class TestSchemaV6(PulseLiteTestCase):
         finally:
             raw.close()
         with store.opened() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], store.SCHEMA_VERSION)
             moves = {r[1] for r in conn.execute("PRAGMA table_info(moves)")}
             events = {r[1] for r in conn.execute("PRAGMA table_info(tick_events)")}
             keys = dict(conn.execute("SELECT id, session_key FROM moves"))

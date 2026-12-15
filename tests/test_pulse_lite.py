@@ -444,6 +444,9 @@ class TestTickDecisions(PulseLiteTestCase):
         if payload.get("status") == "ok" and "move_id" not in payload:
             thread_id, move_id = self.insert_move()
             payload = {**payload, "thread_id": thread_id, "move_id": move_id}
+        if payload.get("status") == "ok" and "count" not in payload:
+            # Mirror engine.compose(): an ok digest always carries count=1.
+            payload = {**payload, "count": 1}
 
         def _fake(*_a, **_kw):
             self.build_calls.append(payload)
@@ -506,8 +509,8 @@ class TestTickDecisions(PulseLiteTestCase):
 
     def test_jitter_window_waiting_skips_gate(self):
         clock.now = lambda: NOW_DT
-        # tick() compares the target against wall-clock time.time().
-        target = time.time() + 3600
+        # tick() compares the target against the pass's clock.now().
+        target = NOW_DT.timestamp() + 3600
         self._set_jitter(target)
         self._stub_digest({"status": "ok", "text": "x"})
         result = run_tick(inject=lambda t: True)

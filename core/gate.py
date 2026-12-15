@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TypedDict
 
-from . import clock, llm, signals, threads
+from . import llm, signals, threads
 
 DEFAULT_MIN_SCORE = 7
 MAX_CANDIDATES = 14
@@ -342,8 +342,8 @@ def choose_and_compose(
     result carries `candidate_count` and a `candidate` preview.
     """
     min_score = clamp_score(min_score)
-    now, today_start = now_dt.timestamp(), clock.day_start(now_dt)
-    moves = threads.due_moves(conn, now, today_start)[:MAX_CANDIDATES]
+    now = now_dt.timestamp()
+    moves = threads.due_moves(conn, now)[:MAX_CANDIDATES]
     if not moves:
         return {"status": "empty", "detail": "no due moves", "candidate_count": 0}
     counted = {"candidate_count": len(moves)}
