@@ -9,3 +9,8 @@ evals/last_run.json
 .backpassrc.json
 
 local_signals.py
+
+# Locally installed agent skills
+.claude/skills/
+skills-lock.json
+.archify/
